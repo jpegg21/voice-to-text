@@ -308,9 +308,22 @@ function updateModelHint() {
   const prefix = m.cached
     ? `${m.description} • Готова офлайн.`
     : `${m.description} • Скачается (${m.size}) при первом запуске.`;
-  els.modelHint.textContent = count > 0
-    ? `${prefix} Найдено моделей на ПК: ${count}.`
-    : prefix;
+
+  const notes = [];
+  if (count > 0) {
+    notes.push(`Найдено для этого режима: ${count}.`);
+  }
+  const otherModels = state.config.other_backend_models || [];
+  const otherName = state.config.other_backend_name || "";
+  if (!m.cached && otherModels.length > 0) {
+    const preview = otherModels.slice(0, 3).map((x) => String(x).split(/[\\/]/).pop()).join(", ");
+    notes.push(`У вас есть модели для ${otherName} (${preview}), но для текущего движка нужен свой формат.`);
+  }
+  const ptModels = state.config.pt_models || [];
+  if (!m.cached && ptModels.length > 0 && otherModels.length === 0) {
+    notes.push(`В кэше найдены .pt файлы (${ptModels.join(", ")}), но они от обычного PyTorch Whisper и здесь не поддерживаются.`);
+  }
+  els.modelHint.textContent = [prefix, ...notes].join(" ");
 }
 
 async function refreshModels(showNotification = true) {

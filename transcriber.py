@@ -356,6 +356,17 @@ def get_device_display_name(device_id: str) -> str:
     return device_id
 
 
+def _find_openai_pt_models() -> list[str]:
+    """Detect legacy OpenAI PyTorch .pt Whisper models (not directly usable by CTranslate2/whisper.cpp)."""
+    whisper_dir = Path.home() / ".cache" / "whisper"
+    if not whisper_dir.is_dir():
+        return []
+    try:
+        return sorted(p.stem for p in whisper_dir.glob("*.pt") if p.is_file() and p.stat().st_size > 1_000_000)
+    except OSError:
+        return []
+
+
 def discover_models(
     extra_dirs: Optional[Iterable[str | Path]] = None,
     backend: str = "cpu",
@@ -364,7 +375,24 @@ def discover_models(
     Auto-detect pre-installed Whisper models for the chosen backend ('cpu' or 'vulkan').
     """
     if backend and backend.startswith("vulkan"):
-        return discover_vulkan_models(extra_dirs=extra_dirs)
+        vk = discover_vulkan_models(extra_dirs=extra_dirs)
+        cpu_disc = _discover_cpu_models(extra_dirs=extra_dirs)
+        vk["other_backend_models"] = [m["id"] for m in cpu_disc["models"] if m.get("cached")]
+        vk["other_backend_name"] = "CPU"
+        vk["pt_models"] = _find_openai_pt_models()
+        return vk
+
+    cpu = _discover_cpu_models(extra_dirs=extra_dirs)
+    vk_disc = discover_vulkan_models(extra_dirs=extra_dirs)
+    cpu["other_backend_models"] = [
+        m["id"] for m in vk_disc["models"] if m.get("cached")
+    ]
+    cpu["other_backend_name"] = "Vulkan GPU"
+    cpu["pt_models"] = _find_openai_pt_models()
+    return cpu
+
+
+def _discover_cpu_models(extra_dirs: Optional[Iterable[str | Path]] = None) -> dict:
 
     repo_to_catalog: dict[str, str] = {}
     catalog_by_id: dict[str, dict] = {}

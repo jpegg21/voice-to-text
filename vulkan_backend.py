@@ -100,7 +100,7 @@ VULKAN_MODEL_CATALOG = [
     },
 ]
 
-_GGML_MAGICS = {b"lmgg", b"tjgg", b"fmgg", b"GGUF"}
+_GGML_MAGICS = {b"lmgg", b"ggml", b"tjgg", b"ggjt", b"fmgg", b"ggmf", b"GGUF"}
 _DEVICE_CACHE_LOCK = threading.Lock()
 _CACHED_VULKAN_DEVICES: Optional[list[dict]] = None
 
@@ -303,6 +303,7 @@ def is_whisper_ggml_file(file_path: str | Path) -> bool:
 def _default_ggml_search_dirs(extra_dirs: Optional[Iterable[str | Path]] = None) -> list[Path]:
     candidates: list[Path] = [
         BASE_DIR / "models",
+        BASE_DIR,
         Path.home() / ".cache" / "whisper",
         Path.home() / ".cache" / "whisper.cpp",
         Path.home() / "models",
@@ -310,6 +311,10 @@ def _default_ggml_search_dirs(extra_dirs: Optional[Iterable[str | Path]] = None)
     local_app = os.environ.get("LOCALAPPDATA")
     if local_app:
         candidates.append(Path(local_app) / "whisper.cpp")
+        candidates.append(Path(local_app) / "Subtitle Edit" / "Whisper")
+    roaming_app = os.environ.get("APPDATA")
+    if roaming_app:
+        candidates.append(Path(roaming_app) / "Buzz")
     env_dir = os.environ.get("WHISPER_CPP_MODELS_DIR")
     if env_dir:
         candidates.append(Path(env_dir))
@@ -390,9 +395,7 @@ def discover_vulkan_models(extra_dirs: Optional[Iterable[str | Path]] = None) ->
                 snap = rev.snapshot_path
                 if not snap.is_dir():
                     continue
-                for f in snap.iterdir():
-                    if not is_whisper_ggml_file(f):
-                        continue
+                for f in _walk_ggml_files(snap, max_depth=3):
                     resolved = f.resolve()
                     if resolved in seen_files:
                         continue
@@ -420,10 +423,11 @@ def discover_vulkan_models(extra_dirs: Optional[Iterable[str | Path]] = None) ->
     except Exception:
         pass
 
-    # 3. Scan local models/ and user-configured dirs
+    # 3. Scan local models/, BASE_DIR (top-level), and user-configured dirs
     scanned_dirs = _default_ggml_search_dirs(extra_dirs)
     for root in scanned_dirs:
-        for f in _walk_ggml_files(root):
+        depth_limit = 1 if root == BASE_DIR else 3
+        for f in _walk_ggml_files(root, max_depth=depth_limit):
             resolved = f.resolve()
             if resolved in seen_files:
                 continue
