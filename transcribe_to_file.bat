@@ -11,6 +11,12 @@ if "%~1"=="" (
     exit /b 0
 )
 
-".venv\Scripts\python.exe" "%~dp0transcribe.py" %*
+call "%~dp0setup_env.bat"
+if errorlevel 1 (
+    pause
+    exit /b 1
+)
+
+"%~dp0.venv\Scripts\python.exe" "%~dp0transcribe.py" %*
 echo.
 pause
