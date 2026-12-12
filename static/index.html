@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Голос в текст — Транскрибация аудио и видео</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">🎙️</div>
+        <div>
+          <h1>Голос в текст</h1>
+          <p class="brand-sub">Аудио и видео → текст, .txt, .docx</p>
+        </div>
+      </div>
+
+      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Загрузить аудио или видео">
+        <input id="file-input" type="file" multiple accept="audio/*,video/*,.mp3,.wav,.wave,.ogg,.oga,.opus,.m4a,.m4b,.aac,.flac,.wma,.amr,.aiff,.aif,.caf,.mka,.weba,.ac3,.spx,.mp4,.mkv,.avi,.mov,.webm,.mpeg,.mpg,.m4v,.ts,.3gp,.flv,.wmv" hidden>
+        <div class="dropzone-icon">🎵 🎬</div>
+        <div class="dropzone-title">Перетащите аудио или видео</div>
+        <div class="dropzone-hint">MP3, WAV, OGG, M4A, FLAC, OPUS, MP4, MKV, MOV, WEBM • 2+ часа без лимита</div>
+        <button id="pick-files-btn" type="button" class="btn btn-primary btn-sm">Выбрать аудио или видео</button>
+      </div>
+
+      <div id="upload-progress-box" class="upload-progress-box hidden">
+        <div class="upload-progress-top">
+          <span id="upload-progress-label">Загрузка файла...</span>
+          <span id="upload-progress-pct">0%</span>
+        </div>
+        <div class="progress-track">
+          <div id="upload-progress-bar" class="progress-bar" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <div class="local-path-box">
+        <label for="local-path-input">Большой файл? Можно указать путь на ПК:</label>
+        <div class="local-path-row">
+          <input id="local-path-input" type="text" placeholder="D:\Видео\запись_2ч.mp4">
+          <button id="local-path-btn" type="button" class="btn btn-secondary btn-sm">Пуск</button>
+        </div>
+      </div>
+
+      <section class="panel settings-panel">
+        <div class="field">
+          <label for="model-select">Модель распознавания</label>
+          <select id="model-select"></select>
+          <div id="model-hint" class="field-hint"></div>
+        </div>
+
+        <div class="field">
+          <label for="language-select">Язык речи</label>
+          <select id="language-select"></select>
+        </div>
+
+        <label class="checkbox-row">
+          <input id="auto-save-checkbox" type="checkbox" checked>
+          <span>Автосохранение в папку <code>transcripts/</code> (.txt и .docx)</span>
+        </label>
+      </section>
+
+      <div class="sidebar-footer-actions">
+        <button id="open-folder-btn" type="button" class="btn btn-secondary btn-full">
+          📁 Открыть папку с документами
+        </button>
+      </div>
+
+      <div class="jobs-header">
+        <span>Файлы</span>
+        <span id="jobs-count" class="badge">0</span>
+      </div>
+      <div id="jobs-list" class="jobs-list">
+        <div class="empty-list">Пока нет загруженных файлов</div>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <div id="empty-state" class="empty-state">
+        <div class="empty-card">
+          <div class="empty-emoji">🎧</div>
+          <h2>Переведите голос из аудио или видео в текст</h2>
+          <p>
+            Загрузите запись слева — программа локально распознает всё, что говорит человек,
+            покажет текст прямо здесь для чтения и копирования и при желании сразу сохранит
+            отдельные файлы <strong>.txt</strong> и <strong>.docx</strong>.
+          </p>
+          <div class="empty-features">
+            <div class="feature-chip">🔒 Работает локально на вашем ПК</div>
+            <div class="feature-chip">🎬 Аудио и видео любых форматов</div>
+            <div class="feature-chip">📄 Сохранение в .TXT, .DOCX и .SRT</div>
+            <div class="feature-chip">⏱️ Клик по фразе перематывает плеер</div>
+          </div>
+          <button id="empty-pick-btn" type="button" class="btn btn-primary">
+            Выбрать файл для транскрибации
+          </button>
+        </div>
+      </div>
+
+      <div id="workspace" class="workspace hidden">
+        <header class="workspace-header">
+          <div class="title-block">
+            <div class="title-row">
+              <span id="job-media-badge" class="media-pill">АУДИО</span>
+              <h2 id="job-filename">Название файла</h2>
+            </div>
+            <div id="job-meta" class="job-meta"></div>
+          </div>
+          <div class="header-actions">
+            <button id="cancel-job-btn" type="button" class="btn btn-danger btn-sm hidden">Остановить</button>
+          </div>
+        </header>
+
+        <div id="progress-panel" class="progress-panel hidden">
+          <div class="progress-top">
+            <span id="progress-message">Подготовка...</span>
+            <span id="progress-percent">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="progress-bar" class="progress-bar" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div id="error-banner" class="error-banner hidden"></div>
+
+        <div id="saved-banner" class="saved-banner hidden">
+          <span id="saved-banner-text"></span>
+          <button id="banner-open-folder-btn" type="button" class="link-btn">Открыть папку</button>
+        </div>
+
+        <div id="player-wrapper" class="player-wrapper hidden">
+          <audio id="audio-player" controls class="media-player hidden"></audio>
+          <video id="video-player" controls class="media-player video-player hidden"></video>
+        </div>
+
+        <div class="toolbar">
+          <div class="tabs" role="tablist">
+            <button id="tab-text" type="button" class="tab active" role="tab" aria-selected="true">
+              Текст (для чтения)
+            </button>
+            <button id="tab-segments" type="button" class="tab" role="tab" aria-selected="false">
+              По таймкодам
+            </button>
+          </div>
+
+          <div class="search-box">
+            <input id="search-input" type="search" placeholder="Поиск по тексту...">
+            <span id="search-count" class="search-count"></span>
+          </div>
+
+          <div class="export-actions">
+            <label class="checkbox-inline" title="Добавлять [мм:сс] при копировании и скачивании">
+              <input id="include-ts-checkbox" type="checkbox">
+              <span>С таймкодами</span>
+            </label>
+            <button id="copy-btn" type="button" class="btn btn-primary">
+              📋 Копировать текст
+            </button>
+            <div class="download-group">
+              <button id="dl-txt-btn" type="button" class="btn btn-secondary btn-sm">.TXT</button>
+              <button id="dl-docx-btn" type="button" class="btn btn-secondary btn-sm">.DOCX</button>
+              <button id="dl-srt-btn" type="button" class="btn btn-secondary btn-sm">.SRT</button>
+            </div>
+          </div>
+        </div>
+
+        <section id="view-text" class="content-pane">
+          <textarea
+            id="transcript-textarea"
+            class="transcript-textarea"
+            spellcheck="false"
+            placeholder="Здесь появится распознанный текст..."
+          ></textarea>
+        </section>
+
+        <section id="view-segments" class="content-pane hidden">
+          <div id="segments-list" class="segments-list"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

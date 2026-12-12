@@ -1,0 +1,691 @@
+from __future__ import annotations
+
+import gc
+import io
+import itertools
+import os
+import re
+import threading
+from dataclasses import dataclass, asdict
+from pathlib import Path
+from typing import Callable, Iterable, Optional
+
+import av
+import numpy as np
+from docx import Document
+from docx.shared import Pt, RGBColor
+from faster_whisper import WhisperModel
+from faster_whisper.utils import _MODELS
+from huggingface_hub import try_to_load_from_cache
+
+SUPPORTED_AUDIO_EXTENSIONS = {
+    ".mp3", ".wav", ".wave", ".ogg", ".oga", ".opus", ".m4a", ".m4b", ".m4p",
+    ".aac", ".adts", ".flac", ".wma", ".amr", ".awb", ".aiff", ".aif", ".aifc",
+    ".ac3", ".eac3", ".dts", ".mp2", ".mpa", ".caf", ".mka", ".weba", ".spx",
+    ".wv", ".ape", ".3ga", ".au", ".snd", ".voc",
+}
+SUPPORTED_VIDEO_EXTENSIONS = {
+    ".mp4", ".mkv", ".avi", ".mov", ".webm", ".mpeg", ".mpg", ".m4v", ".ts", ".3gp", ".flv", ".wmv", ".vob", ".ogv"
+}
+SUPPORTED_MEDIA_EXTENSIONS = SUPPORTED_AUDIO_EXTENSIONS | SUPPORTED_VIDEO_EXTENSIONS
+NON_MEDIA_EXTENSIONS = {
+    ".txt", ".doc", ".docx", ".pdf", ".rtf", ".odt", ".md", ".csv", ".json", ".xml",
+    ".html", ".htm", ".xls", ".xlsx", ".ppt", ".pptx", ".srt", ".vtt",
+    ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".svg", ".ico", ".tiff",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".exe", ".dll", ".msi", ".bat", ".py", ".js",
+}
+
+
+def is_allowed_media_extension(ext: str) -> bool:
+    """Allow all known audio/video extensions and unknown containers, blocking non-media docs."""
+    low = (ext or "").lower()
+    if low in SUPPORTED_MEDIA_EXTENSIONS:
+        return True
+    if not low or low in NON_MEDIA_EXTENSIONS:
+        return False
+    return True
+
+MODEL_CATALOG = [
+    {
+        "id": "tiny",
+        "label": "Tiny — максимально быстрая",
+        "size": "~75 МБ",
+        "description": "Быстрое черновое распознавание для чистой речи",
+    },
+    {
+        "id": "base",
+        "label": "Base — быстрая",
+        "size": "~145 МБ",
+        "description": "Быстрая обработка коротких голосовых и простых записей",
+    },
+    {
+        "id": "small",
+        "label": "Small — рекомендуется",
+        "size": "~465 МБ",
+        "description": "Лучший баланс скорости и точности для русского и английского",
+    },
+    {
+        "id": "medium",
+        "label": "Medium — высокая точность",
+        "size": "~1.5 ГБ",
+        "description": "Высокая точность для сложной речи, терминов и шума",
+    },
+    {
+        "id": "large-v3-turbo",
+        "label": "Large v3 Turbo — максимальное качество",
+        "size": "~1.6 ГБ",
+        "description": "Максимальная точность распознавания при высокой скорости",
+    },
+]
+
+LANGUAGE_OPTIONS = [
+    {"code": "auto", "label": "Автоопределение"},
+    {"code": "ru", "label": "Русский"},
+    {"code": "en", "label": "English"},
+    {"code": "uk", "label": "Українська"},
+    {"code": "be", "label": "Беларуская"},
+    {"code": "kk", "label": "Қазақша"},
+    {"code": "de", "label": "Deutsch"},
+    {"code": "fr", "label": "Français"},
+    {"code": "es", "label": "Español"},
+    {"code": "it", "label": "Italiano"},
+    {"code": "pt", "label": "Português"},
+    {"code": "pl", "label": "Polski"},
+    {"code": "tr", "label": "Türkçe"},
+    {"code": "zh", "label": "中文"},
+    {"code": "ja", "label": "日本語"},
+    {"code": "ko", "label": "한국어"},
+]
+
+
+@dataclass
+class TranscriptSegment:
+    id: int
+    start: float
+    end: float
+    text: str
+
+
+@dataclass
+class MediaInfo:
+    duration: float
+    has_audio: bool
+    has_video: bool
+    media_type: str  # "audio" or "video"
+
+
+def format_timestamp(seconds: float, always_hours: bool = False) -> str:
+    """Format seconds as MM:SS or HH:MM:SS."""
+    total_seconds = max(0, int(round(seconds)))
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours > 0 or always_hours:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def format_srt_timestamp(seconds: float) -> str:
+    """Format seconds as HH:MM:SS,mmm for SubRip (.srt) files."""
+    total_ms = max(0, int(round(seconds * 1000)))
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+def sanitize_filename(name: str) -> str:
+    """Remove Windows-illegal filename characters while preserving Unicode text."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(" .")
+    return cleaned or "transcript"
+
+
+def is_model_cached(model_id: str) -> bool:
+    """Return True if the faster-whisper CTranslate2 model is already cached locally."""
+    repo_id = _MODELS.get(model_id)
+    if not repo_id:
+        return False
+    try:
+        cached = try_to_load_from_cache(repo_id, "model.bin")
+        return isinstance(cached, str) and os.path.isfile(cached)
+    except Exception:
+        return False
+
+
+def get_models_status() -> list[dict]:
+    """Return model catalog annotated with local download/cache status."""
+    result = []
+    for item in MODEL_CATALOG:
+        entry = dict(item)
+        entry["cached"] = is_model_cached(item["id"])
+        result.append(entry)
+    return result
+
+
+def inspect_media(file_path: str | Path) -> MediaInfo:
+    """Inspect audio/video container via PyAV to validate audio stream and read duration."""
+    path = Path(file_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Файл не найден: {path}")
+
+    try:
+        with av.open(str(path)) as container:
+            audio_streams = [s for s in container.streams if s.type == "audio"]
+            video_streams = [s for s in container.streams if s.type == "video"]
+            has_audio = len(audio_streams) > 0
+            # Filter out attached cover art (e.g., MP3 album art reported as single-frame video)
+            real_video = [
+                s for s in video_streams
+                if not (s.disposition and (s.disposition & av.stream.Disposition.attached_pic))
+            ]
+            has_video = len(real_video) > 0
+
+            duration = 0.0
+            if container.duration and container.duration > 0:
+                duration = float(container.duration) / float(av.time_base)
+            elif audio_streams and audio_streams[0].duration and audio_streams[0].time_base:
+                duration = float(audio_streams[0].duration * audio_streams[0].time_base)
+    except av.AVError as exc:
+        raise ValueError(f"Не удалось открыть медиафайл ({exc})") from exc
+
+    if not has_audio:
+        raise ValueError("В этом файле нет звуковой дорожки для распознавания.")
+
+    ext = path.suffix.lower()
+    if has_video and ext not in SUPPORTED_AUDIO_EXTENSIONS:
+        media_type = "video"
+    elif ext in SUPPORTED_VIDEO_EXTENSIONS and has_video:
+        media_type = "video"
+    else:
+        media_type = "audio"
+
+    return MediaInfo(
+        duration=max(0.0, duration),
+        has_audio=has_audio,
+        has_video=has_video,
+        media_type=media_type,
+    )
+
+
+def _find_quiet_split_index(pcm_int16: np.ndarray, sampling_rate: int) -> int:
+    """Pick the quietest 50 ms window near the end of the chunk to avoid cutting mid-word."""
+    window = max(1, sampling_rate // 20)  # 50 ms = 800 samples
+    lookback = min(len(pcm_int16), sampling_rate * 6)
+    if lookback < window * 4 or len(pcm_int16) <= lookback:
+        return len(pcm_int16)
+
+    tail = pcm_int16[-lookback:]
+    usable = (len(tail) // window) * window
+    if usable == 0:
+        return len(pcm_int16)
+
+    frames = tail[:usable].reshape(-1, window).astype(np.float32)
+    energies = np.mean(frames * frames, axis=1)
+    quiet_idx = int(np.argmin(energies))
+    split_in_tail = quiet_idx * window + window // 2
+    return len(pcm_int16) - lookback + split_in_tail
+
+
+def _int16_to_float32(pcm_int16: np.ndarray) -> np.ndarray:
+    """Convert int16 PCM to float32 in [-1, 1] without allocating an extra float32 copy."""
+    arr = pcm_int16.astype(np.float32)
+    arr *= (1.0 / 32768.0)
+    return arr
+
+
+def iter_audio_chunks(
+    file_path: str | Path,
+    sampling_rate: int = 16000,
+    chunk_seconds: int = 600,
+) -> Iterable[tuple[float, np.ndarray]]:
+    """
+    Stream-decode any audio/video file into bounded ~10-minute 16 kHz mono float32 chunks.
+
+    Keeps RAM usage low (~120 MB) even for multi-hour (2+ hours) audio and video files.
+    Yields (offset_seconds, audio_chunk_float32).
+    """
+    resampler = av.audio.resampler.AudioResampler(
+        format="s16",
+        layout="mono",
+        rate=sampling_rate,
+    )
+    chunk_samples = max(sampling_rate * 30, int(chunk_seconds * sampling_rate))
+    pending = bytearray()
+    emitted_samples = 0
+
+    def _safe_frames(frame_iter):
+        it = iter(frame_iter)
+        while True:
+            try:
+                yield next(it)
+            except StopIteration:
+                break
+            except av.error.InvalidDataError:
+                continue
+
+    def _append_resampled(resampled_frames):
+        for rf in resampled_frames:
+            arr = rf.to_ndarray()
+            pending.extend(np.ascontiguousarray(arr, dtype=np.int16).tobytes())
+
+    def _pop_next_chunk(min_samples: int) -> Optional[tuple[float, np.ndarray]]:
+        nonlocal emitted_samples
+        if len(pending) // 2 < min_samples:
+            return None
+        pcm = np.frombuffer(pending, dtype=np.int16)
+        split_at = (
+            _find_quiet_split_index(pcm[:chunk_samples], sampling_rate)
+            if len(pcm) > chunk_samples
+            else len(pcm)
+        )
+        chunk_f32 = _int16_to_float32(pcm[:split_at])
+        del pcm  # Release buffer view on bytearray before resizing pending
+        offset_sec = emitted_samples / float(sampling_rate)
+        emitted_samples += split_at
+        del pending[: split_at * 2]
+        return offset_sec, chunk_f32
+
+    try:
+        with av.open(str(file_path), mode="r") as container:
+            fifo = av.audio.fifo.AudioFifo()
+            for frame in _safe_frames(container.decode(audio=0)):
+                frame.pts = None
+                fifo.write(frame)
+                if fifo.samples >= 160_000:
+                    _append_resampled(resampler.resample(fifo.read()))
+                    while (item := _pop_next_chunk(chunk_samples + sampling_rate * 6)) is not None:
+                        yield item
+
+            if fifo.samples > 0:
+                _append_resampled(resampler.resample(fifo.read()))
+            _append_resampled(resampler.resample(None))
+
+            while (item := _pop_next_chunk(chunk_samples + sampling_rate * 6)) is not None:
+                yield item
+
+            if (item := _pop_next_chunk(1)) is not None:
+                yield item
+    finally:
+        del resampler
+        gc.collect()
+
+
+def decode_audio_to_float32(file_path: str | Path, sampling_rate: int = 16000) -> np.ndarray:
+    """Decode an entire audio/video file to 16 kHz mono float32 PCM using PyAV."""
+    chunks = [chunk for _, chunk in iter_audio_chunks(file_path, sampling_rate=sampling_rate, chunk_seconds=3600)]
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
+    if len(chunks) == 1:
+        return chunks[0]
+    return np.concatenate(chunks)
+
+
+class ModelManager:
+    """Thread-safe loader and cache for WhisperModel instances."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loaded_name: Optional[str] = None
+        self._loaded_model: Optional[WhisperModel] = None
+
+    def get_model(self, model_id: str) -> WhisperModel:
+        valid_ids = {m["id"] for m in MODEL_CATALOG}
+        if model_id not in valid_ids:
+            raise ValueError(f"Неизвестная модель: {model_id}")
+
+        with self._lock:
+            if self._loaded_model is not None and self._loaded_name == model_id:
+                return self._loaded_model
+
+            # Keep memory clean by holding only the active model at a time
+            self._loaded_model = None
+            self._loaded_name = None
+
+            cpu_threads = max(1, min(8, os.cpu_count() or 4))
+            model = WhisperModel(
+                model_id,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=cpu_threads,
+            )
+            self._loaded_model = model
+            self._loaded_name = model_id
+            return model
+
+
+_MODEL_MANAGER = ModelManager()
+_INFERENCE_LOCK = threading.Lock()
+
+
+def format_paragraphs(segments: Iterable[TranscriptSegment | dict]) -> str:
+    """Group transcript segments into clean readable paragraphs."""
+    items = [
+        s if isinstance(s, TranscriptSegment) else TranscriptSegment(**s)
+        for s in segments
+    ]
+    if not items:
+        return ""
+
+    paragraphs: list[str] = []
+    current_parts: list[str] = []
+    sentence_count = 0
+    prev_end: Optional[float] = None
+
+    for seg in items:
+        text = re.sub(r"\s+", " ", seg.text).strip()
+        if not text:
+            continue
+
+        pause = (seg.start - prev_end) if prev_end is not None else 0.0
+        if current_parts and (pause >= 1.35 or (sentence_count >= 5 and len(" ".join(current_parts)) >= 320)):
+            paragraphs.append(" ".join(current_parts))
+            current_parts = []
+            sentence_count = 0
+
+        current_parts.append(text)
+        if text[-1] in ".!?…":
+            sentence_count += 1
+        prev_end = seg.end
+
+    if current_parts:
+        paragraphs.append(" ".join(current_parts))
+
+    return "\n\n".join(paragraphs)
+
+
+def format_timestamped_text(segments: Iterable[TranscriptSegment | dict]) -> str:
+    """Format segments with [MM:SS -> MM:SS] timestamps."""
+    items = [
+        s if isinstance(s, TranscriptSegment) else TranscriptSegment(**s)
+        for s in segments
+    ]
+    if not items:
+        return ""
+
+    use_hours = any(seg.end >= 3600 for seg in items)
+    lines = []
+    for seg in items:
+        text = re.sub(r"\s+", " ", seg.text).strip()
+        if not text:
+            continue
+        start_str = format_timestamp(seg.start, always_hours=use_hours)
+        end_str = format_timestamp(seg.end, always_hours=use_hours)
+        lines.append(f"[{start_str} → {end_str}] {text}")
+    return "\n".join(lines)
+
+
+def format_srt(segments: Iterable[TranscriptSegment | dict]) -> str:
+    """Format segments as standard SubRip (.srt) subtitles."""
+    items = [
+        s if isinstance(s, TranscriptSegment) else TranscriptSegment(**s)
+        for s in segments
+    ]
+    blocks = []
+    idx = 1
+    for seg in items:
+        text = re.sub(r"\s+", " ", seg.text).strip()
+        if not text:
+            continue
+        start_str = format_srt_timestamp(seg.start)
+        end_str = format_srt_timestamp(max(seg.end, seg.start + 0.1))
+        blocks.append(f"{idx}\n{start_str} --> {end_str}\n{text}")
+        idx += 1
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
+
+
+def build_txt_content(
+    segments: Iterable[TranscriptSegment | dict],
+    include_timestamps: bool = False,
+) -> str:
+    if include_timestamps:
+        return format_timestamped_text(segments)
+    return format_paragraphs(segments)
+
+
+def save_txt_document(
+    output_path: str | Path,
+    segments: Iterable[TranscriptSegment | dict],
+    include_timestamps: bool = False,
+) -> Path:
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = build_txt_content(segments, include_timestamps=include_timestamps)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def save_srt_document(
+    output_path: str | Path,
+    segments: Iterable[TranscriptSegment | dict],
+) -> Path:
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = format_srt(segments)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def save_docx_document(
+    output_path: str | Path,
+    segments: Iterable[TranscriptSegment | dict],
+    source_filename: str = "",
+    language: Optional[str] = None,
+    duration: Optional[float] = None,
+    include_timestamps: bool = False,
+) -> Path:
+    """Create a nicely formatted Word (.docx) document containing the transcript."""
+    items = [
+        s if isinstance(s, TranscriptSegment) else TranscriptSegment(**s)
+        for s in segments
+    ]
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    doc = Document()
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = "Calibri"
+    normal_style.font.size = Pt(11.5)
+
+    title_text = source_filename or "Расшифровка аудио/видео"
+    heading = doc.add_heading(title_text, level=1)
+    for run in heading.runs:
+        run.font.name = "Calibri"
+
+    meta_parts = []
+    if language:
+        meta_parts.append(f"Язык: {language}")
+    if duration is not None and duration > 0:
+        meta_parts.append(f"Длительность: {format_timestamp(duration)}")
+    if meta_parts:
+        meta_para = doc.add_paragraph(" • ".join(meta_parts))
+        for run in meta_para.runs:
+            run.font.size = Pt(9.5)
+            run.font.color.rgb = RGBColor(110, 118, 129)
+
+    if include_timestamps:
+        use_hours = any(seg.end >= 3600 for seg in items)
+        for seg in items:
+            text = re.sub(r"\s+", " ", seg.text).strip()
+            if not text:
+                continue
+            p = doc.add_paragraph()
+            p.paragraph_format.space_after = Pt(6)
+            ts_run = p.add_run(
+                f"[{format_timestamp(seg.start, use_hours)} → {format_timestamp(seg.end, use_hours)}] "
+            )
+            ts_run.bold = True
+            ts_run.font.color.rgb = RGBColor(59, 130, 246)
+            p.add_run(text)
+    else:
+        plain = format_paragraphs(items)
+        if plain:
+            for paragraph_text in plain.split("\n\n"):
+                p = doc.add_paragraph(paragraph_text)
+                p.paragraph_format.space_after = Pt(8)
+        else:
+            doc.add_paragraph("(Речь не обнаружена)")
+
+    doc.save(str(path))
+    return path
+
+
+def transcribe_file(
+    file_path: str | Path,
+    model_id: str = "small",
+    language: str = "auto",
+    on_status: Optional[Callable[[str, dict], None]] = None,
+    on_segment: Optional[Callable[[TranscriptSegment, float], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    chunk_seconds: int = 600,
+) -> dict:
+    """
+    Transcribe an audio or video file locally using faster-whisper.
+
+    Processes media in bounded streaming chunks (~10 min each) so 2+ hour audio/video
+    files run reliably with low memory footprint and no duration limit.
+
+    Callbacks:
+    - on_status(stage, payload): stage in {'inspecting', 'loading_model', 'transcribing'}
+    - on_segment(segment, progress_pct): called for each decoded segment
+    """
+    if on_status:
+        on_status("inspecting", {"message": "Проверка аудиодорожки..."})
+
+    media_info = inspect_media(file_path)
+
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("Отменено пользователем")
+
+    cached = is_model_cached(model_id)
+    if on_status:
+        msg = (
+            f"Загрузка модели «{model_id}» в память..."
+            if cached
+            else f"Скачивание модели «{model_id}» (только при первом запуске)..."
+        )
+        on_status(
+            "loading_model",
+            {
+                "message": msg,
+                "model": model_id,
+                "cached": cached,
+                "duration": media_info.duration,
+                "media_type": media_info.media_type,
+            },
+        )
+
+    lang_arg = None if not language or language == "auto" else language
+    detected_language = lang_arg or ""
+    language_probability = 0.0
+    total_duration = media_info.duration
+    segments: list[TranscriptSegment] = []
+    seg_counter = 0
+
+    with _INFERENCE_LOCK:
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Отменено пользователем")
+
+        model = _MODEL_MANAGER.get_model(model_id)
+
+        if on_status:
+            on_status(
+                "transcribing",
+                {
+                    "message": "Распознавание речи...",
+                    "duration": total_duration,
+                    "media_type": media_info.media_type,
+                },
+            )
+
+        chunk_lang = lang_arg
+        max_end_seen = 0.0
+
+        for offset_sec, audio_chunk in iter_audio_chunks(
+            file_path,
+            sampling_rate=16000,
+            chunk_seconds=chunk_seconds,
+        ):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Отменено пользователем")
+
+            chunk_dur = len(audio_chunk) / 16000.0
+            max_end_seen = max(max_end_seen, offset_sec + chunk_dur)
+            if total_duration <= 0:
+                total_duration = max_end_seen
+
+            if len(audio_chunk) == 0:
+                continue
+
+            segments_iter, info = model.transcribe(
+                audio_chunk,
+                language=chunk_lang,
+                task="transcribe",
+                beam_size=5,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 500},
+            )
+
+            info_lang = getattr(info, "language", None) or ""
+            info_prob = float(getattr(info, "language_probability", 0.0) or 0.0)
+            chunk_had_speech = False
+
+            for raw_seg in segments_iter:
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("Отменено пользователем")
+
+                text = re.sub(r"\s+", " ", raw_seg.text).strip()
+                if not text:
+                    continue
+
+                if not chunk_had_speech:
+                    chunk_had_speech = True
+                    if info_lang and (not detected_language or (chunk_lang is None and info_prob >= 0.65)):
+                        detected_language = info_lang
+                        language_probability = info_prob
+                        if chunk_lang is None and info_prob >= 0.7:
+                            chunk_lang = info_lang
+                        if on_status:
+                            on_status(
+                                "transcribing",
+                                {
+                                    "message": "Распознавание речи...",
+                                    "duration": max(total_duration, max_end_seen),
+                                    "detected_language": detected_language,
+                                    "language_probability": round(language_probability, 3),
+                                },
+                            )
+
+                seg_counter += 1
+                global_start = round(offset_sec + float(raw_seg.start), 2)
+                global_end = round(offset_sec + float(raw_seg.end), 2)
+
+                seg = TranscriptSegment(
+                    id=seg_counter,
+                    start=global_start,
+                    end=global_end,
+                    text=text,
+                )
+                segments.append(seg)
+
+                progress = 0.0
+                effective_total = max(total_duration, max_end_seen)
+                if effective_total > 0:
+                    progress = min(99.0, round((seg.end / effective_total) * 100.0, 1))
+
+                if on_segment:
+                    on_segment(seg, progress)
+
+            del audio_chunk
+
+    final_duration = round(max(total_duration, max_end_seen), 2)
+    plain_text = format_paragraphs(segments)
+    timestamped_text = format_timestamped_text(segments)
+
+    return {
+        "segments": [asdict(s) for s in segments],
+        "text": plain_text,
+        "timestamped_text": timestamped_text,
+        "duration": final_duration,
+        "media_type": media_info.media_type,
+        "language": detected_language,
+        "language_probability": round(language_probability, 3),
+    }

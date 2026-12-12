@@ -1,0 +1,881 @@
+const state = {
+  config: null,
+  jobs: [],
+  activeJobId: null,
+  activeJob: null,
+  eventSource: null,
+  activeTab: "text",
+  editedTextByJob: {},
+  lastSearchIndex: 0,
+};
+
+const els = {
+  dropzone: document.getElementById("dropzone"),
+  fileInput: document.getElementById("file-input"),
+  pickFilesBtn: document.getElementById("pick-files-btn"),
+  emptyPickBtn: document.getElementById("empty-pick-btn"),
+  uploadProgressBox: document.getElementById("upload-progress-box"),
+  uploadProgressLabel: document.getElementById("upload-progress-label"),
+  uploadProgressPct: document.getElementById("upload-progress-pct"),
+  uploadProgressBar: document.getElementById("upload-progress-bar"),
+  localPathInput: document.getElementById("local-path-input"),
+  localPathBtn: document.getElementById("local-path-btn"),
+  modelSelect: document.getElementById("model-select"),
+  modelHint: document.getElementById("model-hint"),
+  languageSelect: document.getElementById("language-select"),
+  autoSaveCheckbox: document.getElementById("auto-save-checkbox"),
+  openFolderBtn: document.getElementById("open-folder-btn"),
+  bannerOpenFolderBtn: document.getElementById("banner-open-folder-btn"),
+  jobsCount: document.getElementById("jobs-count"),
+  jobsList: document.getElementById("jobs-list"),
+  emptyState: document.getElementById("empty-state"),
+  workspace: document.getElementById("workspace"),
+  jobMediaBadge: document.getElementById("job-media-badge"),
+  jobFilename: document.getElementById("job-filename"),
+  jobMeta: document.getElementById("job-meta"),
+  cancelJobBtn: document.getElementById("cancel-job-btn"),
+  progressPanel: document.getElementById("progress-panel"),
+  progressMessage: document.getElementById("progress-message"),
+  progressPercent: document.getElementById("progress-percent"),
+  progressBar: document.getElementById("progress-bar"),
+  errorBanner: document.getElementById("error-banner"),
+  savedBanner: document.getElementById("saved-banner"),
+  savedBannerText: document.getElementById("saved-banner-text"),
+  playerWrapper: document.getElementById("player-wrapper"),
+  audioPlayer: document.getElementById("audio-player"),
+  videoPlayer: document.getElementById("video-player"),
+  tabText: document.getElementById("tab-text"),
+  tabSegments: document.getElementById("tab-segments"),
+  viewText: document.getElementById("view-text"),
+  viewSegments: document.getElementById("view-segments"),
+  searchInput: document.getElementById("search-input"),
+  searchCount: document.getElementById("search-count"),
+  includeTsCheckbox: document.getElementById("include-ts-checkbox"),
+  copyBtn: document.getElementById("copy-btn"),
+  dlTxtBtn: document.getElementById("dl-txt-btn"),
+  dlDocxBtn: document.getElementById("dl-docx-btn"),
+  dlSrtBtn: document.getElementById("dl-srt-btn"),
+  textarea: document.getElementById("transcript-textarea"),
+  segmentsList: document.getElementById("segments-list"),
+  toast: document.getElementById("toast"),
+};
+
+let toastTimer = null;
+function showToast(text) {
+  els.toast.textContent = text;
+  els.toast.classList.remove("hidden");
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => els.toast.classList.add("hidden"), 2500);
+}
+
+function formatDuration(seconds) {
+  if (!seconds || seconds <= 0) return "00:00";
+  const total = Math.max(0, Math.round(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, "0");
+  const ss = String(s).padStart(2, "0");
+  return h > 0 ? `${String(h).padStart(2, "0")}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+function escapeHtml(str) {
+  return str
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function highlightMatch(text, query) {
+  if (!query) return escapeHtml(text);
+  const safeQuery = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(${safeQuery})`, "gi");
+  return escapeHtml(text).replace(re, "<mark>$1</mark>");
+}
+
+function statusLabel(status, progress) {
+  switch (status) {
+    case "queued":
+      return "В очереди";
+    case "inspecting":
+      return "Проверка файла...";
+    case "loading_model":
+      return "Загрузка модели...";
+    case "transcribing":
+      return `Распознавание ${Math.round(progress || 0)}%`;
+    case "completed":
+      return "Готово";
+    case "cancelled":
+      return "Отменено";
+    case "error":
+      return "Ошибка";
+    default:
+      return status;
+  }
+}
+
+function isJobActive(status) {
+  return ["queued", "inspecting", "loading_model", "transcribing"].includes(status);
+}
+
+function formatParagraphsClient(segments) {
+  if (!segments || !segments.length) return "";
+  const paragraphs = [];
+  let parts = [];
+  let sentenceCount = 0;
+  let prevEnd = null;
+  for (const seg of segments) {
+    const text = (seg.text || "").replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    const pause = prevEnd !== null ? seg.start - prevEnd : 0;
+    if (parts.length && (pause >= 1.35 || (sentenceCount >= 5 && parts.join(" ").length >= 320))) {
+      paragraphs.push(parts.join(" "));
+      parts = [];
+      sentenceCount = 0;
+    }
+    parts.push(text);
+    if (/[.!?…]$/.test(text)) sentenceCount += 1;
+    prevEnd = seg.end;
+  }
+  if (parts.length) paragraphs.push(parts.join(" "));
+  return paragraphs.join("\n\n");
+}
+
+function formatTimestampedClient(segments) {
+  if (!segments || !segments.length) return "";
+  return segments
+    .map((s) => `[${formatDuration(s.start)} → ${formatDuration(s.end)}] ${(s.text || "").trim()}`)
+    .join("\n");
+}
+
+async function fetchConfig() {
+  const res = await fetch("/api/config");
+  if (!res.ok) return;
+  const data = await res.json();
+  state.config = data;
+
+  const prevModel = els.modelSelect.value || localStorage.getItem("selectedModel") || "small";
+  els.modelSelect.innerHTML = "";
+  for (const m of data.models) {
+    const opt = document.createElement("option");
+    opt.value = m.id;
+    const mark = m.cached ? "✓ скачана" : m.size;
+    opt.textContent = `${m.label} (${mark})`;
+    els.modelSelect.appendChild(opt);
+  }
+  if ([...els.modelSelect.options].some((o) => o.value === prevModel)) {
+    els.modelSelect.value = prevModel;
+  }
+  updateModelHint();
+
+  const prevLang = els.languageSelect.value || localStorage.getItem("selectedLang") || "auto";
+  els.languageSelect.innerHTML = "";
+  for (const lang of data.languages) {
+    const opt = document.createElement("option");
+    opt.value = lang.code;
+    opt.textContent = lang.label;
+    els.languageSelect.appendChild(opt);
+  }
+  if ([...els.languageSelect.options].some((o) => o.value === prevLang)) {
+    els.languageSelect.value = prevLang;
+  }
+}
+
+function updateModelHint() {
+  if (!state.config) return;
+  const m = state.config.models.find((x) => x.id === els.modelSelect.value);
+  if (!m) return;
+  els.modelHint.textContent = m.cached
+    ? `${m.description} • Готова к работе офлайн.`
+    : `${m.description} • Скачается (${m.size}) при первом запуске.`;
+}
+
+async function fetchJobs() {
+  const res = await fetch("/api/jobs");
+  if (!res.ok) return;
+  const data = await res.json();
+  state.jobs = data.jobs || [];
+  renderJobsList();
+
+  if (!state.activeJobId && state.jobs.length > 0) {
+    await selectJob(state.jobs[0].id);
+  }
+}
+
+function renderJobsList() {
+  els.jobsCount.textContent = String(state.jobs.length);
+  if (!state.jobs.length) {
+    els.jobsList.innerHTML = '<div class="empty-list">Пока нет загруженных файлов</div>';
+    return;
+  }
+
+  els.jobsList.innerHTML = "";
+  for (const job of state.jobs) {
+    const card = document.createElement("div");
+    card.className = "job-item" + (job.id === state.activeJobId ? " active" : "");
+
+    const statusClass =
+      job.status === "completed"
+        ? "completed"
+        : job.status === "error"
+        ? "error"
+        : job.status === "cancelled"
+        ? "cancelled"
+        : "working";
+
+    const top = document.createElement("div");
+    top.className = "job-item-top";
+
+    const name = document.createElement("div");
+    name.className = "job-item-name";
+    name.title = job.filename;
+    name.textContent = `${job.media_type === "video" ? "🎬" : "🎵"} ${job.filename}`;
+
+    const delBtn = document.createElement("button");
+    delBtn.className = "job-delete-btn";
+    delBtn.type = "button";
+    delBtn.title = "Удалить из списка";
+    delBtn.textContent = "✕";
+    delBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      await deleteJob(job.id);
+    });
+
+    top.appendChild(name);
+    top.appendChild(delBtn);
+
+    const sub = document.createElement("div");
+    sub.className = "job-item-sub";
+
+    const st = document.createElement("span");
+    st.className = `status-dot ${statusClass}`;
+    st.textContent = `● ${statusLabel(job.status, job.progress)}`;
+
+    const dur = document.createElement("span");
+    dur.textContent = job.duration > 0 ? formatDuration(job.duration) : "";
+
+    sub.appendChild(st);
+    sub.appendChild(dur);
+
+    card.appendChild(top);
+    card.appendChild(sub);
+    card.addEventListener("click", () => selectJob(job.id));
+    els.jobsList.appendChild(card);
+  }
+}
+
+function updateJobSummaryInList(job) {
+  const idx = state.jobs.findIndex((j) => j.id === job.id);
+  const summary = {
+    id: job.id,
+    filename: job.filename,
+    model: job.model,
+    language: job.language,
+    detected_language: job.detected_language || "",
+    status: job.status,
+    message: job.message || "",
+    progress: job.progress || 0,
+    duration: job.duration || 0,
+    media_type: job.media_type || "audio",
+    has_media: Boolean(job.has_media),
+    saved_files: job.saved_files || {},
+    segment_count: (job.segments || []).length,
+    created_at: job.created_at || Date.now() / 1000,
+    error: job.error || "",
+  };
+  if (idx >= 0) {
+    state.jobs[idx] = { ...state.jobs[idx], ...summary };
+  } else {
+    state.jobs.unshift(summary);
+  }
+  renderJobsList();
+}
+
+function closeEventSource() {
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+  }
+}
+
+async function selectJob(jobId) {
+  state.activeJobId = jobId;
+  renderJobsList();
+  closeEventSource();
+
+  const res = await fetch(`/api/jobs/${jobId}`);
+  if (!res.ok) return;
+  const data = await res.json();
+  state.activeJob = data.job;
+  renderWorkspace(true);
+
+  if (isJobActive(state.activeJob.status)) {
+    subscribeToJob(jobId);
+  }
+}
+
+function subscribeToJob(jobId) {
+  closeEventSource();
+  const es = new EventSource(`/api/jobs/${jobId}/events`);
+  state.eventSource = es;
+
+  es.addEventListener("snapshot", (ev) => {
+    const job = JSON.parse(ev.data);
+    if (state.activeJobId !== jobId) return;
+    state.activeJob = job;
+    updateJobSummaryInList(job);
+    renderWorkspace(false);
+  });
+
+  es.addEventListener("status", (ev) => {
+    const payload = JSON.parse(ev.data);
+    if (!state.activeJob || state.activeJob.id !== jobId) return;
+    state.activeJob.status = payload.status;
+    state.activeJob.message = payload.message || "";
+    if (payload.duration) state.activeJob.duration = payload.duration;
+    if (payload.detected_language) state.activeJob.detected_language = payload.detected_language;
+    updateJobSummaryInList(state.activeJob);
+    renderWorkspace(false);
+  });
+
+  es.addEventListener("segment", (ev) => {
+    const payload = JSON.parse(ev.data);
+    if (!state.activeJob || state.activeJob.id !== jobId) return;
+    const seg = payload.segment;
+    const existing = state.activeJob.segments || [];
+    if (!existing.some((s) => s.id === seg.id)) {
+      existing.push(seg);
+    }
+    state.activeJob.segments = existing;
+    state.activeJob.progress = payload.progress;
+    state.activeJob.text = formatParagraphsClient(existing);
+    state.activeJob.timestamped_text = formatTimestampedClient(existing);
+    updateJobSummaryInList(state.activeJob);
+    renderWorkspace(false);
+  });
+
+  es.addEventListener("completed", async (ev) => {
+    const job = JSON.parse(ev.data);
+    if (state.activeJob && state.activeJob.id === jobId) {
+      state.activeJob = job;
+      renderWorkspace(false);
+    }
+    updateJobSummaryInList(job);
+    closeEventSource();
+    await fetchConfig();
+    showToast(`Готово: ${job.filename}`);
+  });
+
+  es.addEventListener("cancelled", (ev) => {
+    const job = JSON.parse(ev.data);
+    if (state.activeJob && state.activeJob.id === jobId) {
+      state.activeJob = job;
+      renderWorkspace(false);
+    }
+    updateJobSummaryInList(job);
+    closeEventSource();
+  });
+
+  es.addEventListener("error", (ev) => {
+    if (ev.data) {
+      const job = JSON.parse(ev.data);
+      if (state.activeJob && state.activeJob.id === jobId) {
+        state.activeJob = job;
+        renderWorkspace(false);
+      }
+      updateJobSummaryInList(job);
+      closeEventSource();
+    }
+  });
+}
+
+function getActiveMediaPlayer() {
+  const job = state.activeJob;
+  if (!job || !job.has_media) return null;
+  return job.media_type === "video" ? els.videoPlayer : els.audioPlayer;
+}
+
+function setupMediaPlayer(job) {
+  els.audioPlayer.pause();
+  els.videoPlayer.pause();
+
+  if (!job.has_media) {
+    els.playerWrapper.classList.add("hidden");
+    els.audioPlayer.classList.add("hidden");
+    els.videoPlayer.classList.add("hidden");
+    els.audioPlayer.removeAttribute("src");
+    els.videoPlayer.removeAttribute("src");
+    return;
+  }
+
+  const mediaUrl = `/api/jobs/${job.id}/media`;
+  els.playerWrapper.classList.remove("hidden");
+
+  if (job.media_type === "video") {
+    els.audioPlayer.classList.add("hidden");
+    els.audioPlayer.removeAttribute("src");
+    els.videoPlayer.classList.remove("hidden");
+    if (els.videoPlayer.dataset.jobId !== job.id) {
+      els.videoPlayer.src = mediaUrl;
+      els.videoPlayer.dataset.jobId = job.id;
+    }
+  } else {
+    els.videoPlayer.classList.add("hidden");
+    els.videoPlayer.removeAttribute("src");
+    els.audioPlayer.classList.remove("hidden");
+    if (els.audioPlayer.dataset.jobId !== job.id) {
+      els.audioPlayer.src = mediaUrl;
+      els.audioPlayer.dataset.jobId = job.id;
+    }
+  }
+}
+
+function renderWorkspace(reloadPlayer) {
+  const job = state.activeJob;
+  if (!job) {
+    els.emptyState.classList.remove("hidden");
+    els.workspace.classList.add("hidden");
+    return;
+  }
+
+  els.emptyState.classList.add("hidden");
+  els.workspace.classList.remove("hidden");
+
+  els.jobMediaBadge.textContent = job.media_type === "video" ? "ВИДЕО" : "АУДИО";
+  els.jobFilename.textContent = job.filename;
+
+  const metaParts = [`Модель: ${job.model}`];
+  if (job.duration > 0) metaParts.push(`Длительность: ${formatDuration(job.duration)}`);
+  if (job.detected_language) metaParts.push(`Язык: ${job.detected_language.toUpperCase()}`);
+  if (job.segments && job.segments.length) metaParts.push(`Фраз: ${job.segments.length}`);
+  els.jobMeta.textContent = metaParts.join(" • ");
+
+  const active = isJobActive(job.status);
+  els.cancelJobBtn.classList.toggle("hidden", !active);
+  els.progressPanel.classList.toggle("hidden", !active);
+  if (active) {
+    const pct = Math.round(job.progress || 0);
+    els.progressMessage.textContent = job.message || "Обработка...";
+    els.progressPercent.textContent = `${pct}%`;
+    els.progressBar.style.width = `${pct}%`;
+  }
+
+  if (job.status === "error" && job.error) {
+    els.errorBanner.textContent = `Ошибка распознавания: ${job.error}`;
+    els.errorBanner.classList.remove("hidden");
+  } else {
+    els.errorBanner.classList.add("hidden");
+  }
+
+  const saved = job.saved_files || {};
+  if (job.status === "completed" && (saved.txt || saved.docx)) {
+    const filesList = [saved.txt, saved.docx].filter(Boolean).join("  и  ");
+    els.savedBannerText.textContent = `✓ Документы сохранены: ${filesList}`;
+    els.savedBanner.classList.remove("hidden");
+  } else {
+    els.savedBanner.classList.add("hidden");
+  }
+
+  if (reloadPlayer) {
+    setupMediaPlayer(job);
+  }
+
+  renderTranscriptViews();
+}
+
+function renderTranscriptViews() {
+  const job = state.activeJob;
+  if (!job) return;
+
+  const includeTs = els.includeTsCheckbox.checked;
+  const query = els.searchInput.value.trim();
+
+  // Plain / Timestamped textarea
+  const customKey = `${job.id}:${includeTs ? "ts" : "plain"}`;
+  let displayText;
+  if (state.editedTextByJob[customKey] !== undefined && !isJobActive(job.status)) {
+    displayText = state.editedTextByJob[customKey];
+  } else {
+    displayText = includeTs
+      ? job.timestamped_text || formatTimestampedClient(job.segments || [])
+      : job.text || formatParagraphsClient(job.segments || []);
+  }
+
+  if (els.textarea.value !== displayText) {
+    const wasAtBottom =
+      els.textarea.scrollHeight - els.textarea.scrollTop - els.textarea.clientHeight < 40;
+    els.textarea.value = displayText;
+    if (isJobActive(job.status) && wasAtBottom) {
+      els.textarea.scrollTop = els.textarea.scrollHeight;
+    }
+  }
+
+  // Segments view
+  const segments = job.segments || [];
+  const qLower = query.toLowerCase();
+  const filtered = qLower
+    ? segments.filter((s) => (s.text || "").toLowerCase().includes(qLower))
+    : segments;
+
+  if (query) {
+    if (state.activeTab === "segments") {
+      els.searchCount.textContent = `Найдено: ${filtered.length}`;
+    } else {
+      const safe = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const matches = (displayText.match(new RegExp(safe, "gi")) || []).length;
+      els.searchCount.textContent = `Совпадений: ${matches}`;
+    }
+  } else {
+    els.searchCount.textContent = "";
+  }
+
+  if (!filtered.length) {
+    els.segmentsList.innerHTML = `<div class="empty-list">${
+      segments.length ? "Ничего не найдено по запросу" : "Распознанные фразы появятся здесь"
+    }</div>`;
+  } else {
+    const fragment = document.createDocumentFragment();
+    for (const seg of filtered) {
+      const row = document.createElement("div");
+      row.className = "segment-row";
+      row.dataset.start = String(seg.start);
+      row.dataset.end = String(seg.end);
+
+      const timeEl = document.createElement("div");
+      timeEl.className = "segment-time";
+      timeEl.textContent = `${formatDuration(seg.start)} → ${formatDuration(seg.end)}`;
+
+      const textEl = document.createElement("div");
+      textEl.className = "segment-text";
+      textEl.innerHTML = highlightMatch(seg.text || "", query);
+
+      row.appendChild(timeEl);
+      row.appendChild(textEl);
+      row.addEventListener("click", () => seekTo(seg.start));
+      fragment.appendChild(row);
+    }
+    els.segmentsList.innerHTML = "";
+    els.segmentsList.appendChild(fragment);
+  }
+
+  const hasContent = segments.length > 0 || Boolean(displayText);
+  els.copyBtn.disabled = !hasContent;
+  els.dlTxtBtn.disabled = !hasContent;
+  els.dlDocxBtn.disabled = !hasContent;
+  els.dlSrtBtn.disabled = segments.length === 0;
+}
+
+function seekTo(seconds) {
+  const player = getActiveMediaPlayer();
+  if (!player) return;
+  player.currentTime = Math.max(0, seconds);
+  player.play().catch(() => {});
+}
+
+function syncActiveSegmentHighlight() {
+  const player = getActiveMediaPlayer();
+  if (!player || state.activeTab !== "segments") return;
+  const t = player.currentTime;
+  const rows = els.segmentsList.querySelectorAll(".segment-row");
+  for (const row of rows) {
+    const start = parseFloat(row.dataset.start || "0");
+    const end = parseFloat(row.dataset.end || "0");
+    row.classList.toggle("current", t >= start && t <= end + 0.15);
+  }
+}
+
+els.audioPlayer.addEventListener("timeupdate", syncActiveSegmentHighlight);
+els.videoPlayer.addEventListener("timeupdate", syncActiveSegmentHighlight);
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return "0 Б";
+  const units = ["Б", "КБ", "МБ", "ГБ"];
+  let idx = 0;
+  let val = bytes;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val.toFixed(idx >= 2 ? 1 : 0)} ${units[idx]}`;
+}
+
+function uploadSingleFileRaw(file, model, language, autoSave) {
+  return new Promise((resolve, reject) => {
+    const params = new URLSearchParams({
+      filename: file.name,
+      model,
+      language,
+      auto_save: String(autoSave),
+    });
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/transcribe-raw?${params.toString()}`);
+
+    els.uploadProgressBox.classList.remove("hidden");
+    els.uploadProgressLabel.textContent = `Загрузка: ${file.name}`;
+    els.uploadProgressPct.textContent = "0%";
+    els.uploadProgressBar.style.width = "0%";
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+        els.uploadProgressLabel.textContent = `${file.name} (${formatBytes(ev.loaded)} / ${formatBytes(ev.total)})`;
+        els.uploadProgressPct.textContent = `${pct}%`;
+        els.uploadProgressBar.style.width = `${pct}%`;
+      }
+    };
+
+    xhr.onload = () => {
+      try {
+        const payload = JSON.parse(xhr.responseText || "{}");
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(payload);
+        } else {
+          reject(new Error(payload.detail || `Ошибка загрузки: ${file.name}`));
+        }
+      } catch {
+        reject(new Error(`Ошибка сервера (${xhr.status}) для ${file.name}`));
+      }
+    };
+
+    xhr.onerror = () => reject(new Error(`Сбой сети при отправке ${file.name}`));
+    xhr.send(file);
+  });
+}
+
+async function uploadFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+
+  const model = els.modelSelect.value || "small";
+  const language = els.languageSelect.value || "auto";
+  const autoSave = els.autoSaveCheckbox.checked;
+
+  let firstJobId = null;
+  try {
+    for (const file of files) {
+      try {
+        const payload = await uploadSingleFileRaw(file, model, language, autoSave);
+        updateJobSummaryInList(payload.job);
+        if (!firstJobId) firstJobId = payload.job.id;
+      } catch (err) {
+        showToast(err.message || `Ошибка: ${file.name}`);
+      }
+    }
+  } finally {
+    els.uploadProgressBox.classList.add("hidden");
+  }
+
+  if (firstJobId) {
+    await selectJob(firstJobId);
+  }
+}
+
+async function submitLocalPath() {
+  const rawPath = els.localPathInput.value.trim();
+  if (!rawPath) {
+    showToast("Вставьте путь к аудио- или видеофайлу");
+    return;
+  }
+  const model = els.modelSelect.value || "small";
+  const language = els.languageSelect.value || "auto";
+  const autoSave = els.autoSaveCheckbox.checked;
+
+  els.localPathBtn.disabled = true;
+  try {
+    const res = await fetch("/api/transcribe-path", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: rawPath, model, language, auto_save: autoSave }),
+    });
+    const payload = await res.json();
+    if (!res.ok) {
+      showToast(payload.detail || "Не удалось открыть файл");
+      return;
+    }
+    els.localPathInput.value = "";
+    updateJobSummaryInList(payload.job);
+    await selectJob(payload.job.id);
+    showToast(`Добавлен: ${payload.job.filename}`);
+  } catch {
+    showToast("Ошибка при обращении к локальному файлу");
+  } finally {
+    els.localPathBtn.disabled = false;
+  }
+}
+
+async function deleteJob(jobId) {
+  const res = await fetch(`/api/jobs/${jobId}`, { method: "DELETE" });
+  if (!res.ok) return;
+  state.jobs = state.jobs.filter((j) => j.id !== jobId);
+  if (state.activeJobId === jobId) {
+    closeEventSource();
+    state.activeJobId = state.jobs[0]?.id || null;
+    state.activeJob = null;
+    if (state.activeJobId) {
+      await selectJob(state.activeJobId);
+    } else {
+      renderWorkspace(true);
+    }
+  }
+  renderJobsList();
+}
+
+function switchTab(tab) {
+  state.activeTab = tab;
+  const isText = tab === "text";
+  els.tabText.classList.toggle("active", isText);
+  els.tabSegments.classList.toggle("active", !isText);
+  els.tabText.setAttribute("aria-selected", String(isText));
+  els.tabSegments.setAttribute("aria-selected", String(!isText));
+  els.viewText.classList.toggle("hidden", !isText);
+  els.viewSegments.classList.toggle("hidden", isText);
+  renderTranscriptViews();
+}
+
+async function copyTranscript() {
+  const text = els.textarea.value;
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast("Текст скопирован в буфер обмена");
+  } catch {
+    els.textarea.focus();
+    els.textarea.select();
+    document.execCommand("copy");
+    showToast("Текст скопирован");
+  }
+}
+
+function downloadExport(fmt) {
+  if (!state.activeJobId) return;
+  const ts = els.includeTsCheckbox.checked ? "1" : "0";
+  const url = `/api/jobs/${state.activeJobId}/export?fmt=${fmt}&timestamps=${ts}`;
+  const link = document.createElement("a");
+  link.href = url;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+async function openTranscriptsFolder() {
+  const res = await fetch("/api/open-transcripts", { method: "POST" });
+  if (res.ok) {
+    showToast("Папка transcripts открыта");
+  }
+}
+
+// Event listeners
+els.pickFilesBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  els.fileInput.click();
+});
+els.emptyPickBtn.addEventListener("click", () => els.fileInput.click());
+els.dropzone.addEventListener("click", () => els.fileInput.click());
+els.dropzone.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    els.fileInput.click();
+  }
+});
+
+els.fileInput.addEventListener("change", () => {
+  if (els.fileInput.files?.length) {
+    uploadFiles(els.fileInput.files);
+    els.fileInput.value = "";
+  }
+});
+
+["dragenter", "dragover"].forEach((evName) => {
+  els.dropzone.addEventListener(evName, (e) => {
+    e.preventDefault();
+    els.dropzone.classList.add("dragover");
+  });
+});
+
+["dragleave", "drop"].forEach((evName) => {
+  els.dropzone.addEventListener(evName, (e) => {
+    e.preventDefault();
+    els.dropzone.classList.remove("dragover");
+  });
+});
+
+els.dropzone.addEventListener("drop", (e) => {
+  if (e.dataTransfer?.files?.length) {
+    uploadFiles(e.dataTransfer.files);
+  }
+});
+
+// Allow dropping onto the whole window too
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+  if (e.dataTransfer?.files?.length && e.target !== els.dropzone) {
+    uploadFiles(e.dataTransfer.files);
+  }
+});
+
+els.modelSelect.addEventListener("change", () => {
+  localStorage.setItem("selectedModel", els.modelSelect.value);
+  updateModelHint();
+});
+
+els.languageSelect.addEventListener("change", () => {
+  localStorage.setItem("selectedLang", els.languageSelect.value);
+});
+
+els.tabText.addEventListener("click", () => switchTab("text"));
+els.tabSegments.addEventListener("click", () => switchTab("segments"));
+els.includeTsCheckbox.addEventListener("change", () => renderTranscriptViews());
+els.searchInput.addEventListener("input", () => {
+  state.lastSearchIndex = 0;
+  renderTranscriptViews();
+});
+
+els.searchInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && state.activeTab === "text") {
+    const q = els.searchInput.value.trim().toLowerCase();
+    if (!q) return;
+    const text = els.textarea.value.toLowerCase();
+    let idx = text.indexOf(q, state.lastSearchIndex);
+    if (idx < 0) idx = text.indexOf(q, 0);
+    if (idx >= 0) {
+      els.textarea.focus();
+      els.textarea.setSelectionRange(idx, idx + q.length);
+      state.lastSearchIndex = idx + q.length;
+    }
+  }
+});
+
+els.textarea.addEventListener("input", () => {
+  if (!state.activeJob || isJobActive(state.activeJob.status)) return;
+  const key = `${state.activeJob.id}:${els.includeTsCheckbox.checked ? "ts" : "plain"}`;
+  state.editedTextByJob[key] = els.textarea.value;
+});
+
+els.copyBtn.addEventListener("click", copyTranscript);
+els.dlTxtBtn.addEventListener("click", () => downloadExport("txt"));
+els.dlDocxBtn.addEventListener("click", () => downloadExport("docx"));
+els.dlSrtBtn.addEventListener("click", () => downloadExport("srt"));
+els.openFolderBtn.addEventListener("click", openTranscriptsFolder);
+els.bannerOpenFolderBtn.addEventListener("click", openTranscriptsFolder);
+
+els.cancelJobBtn.addEventListener("click", async () => {
+  if (!state.activeJobId) return;
+  await fetch(`/api/jobs/${state.activeJobId}/cancel`, { method: "POST" });
+});
+
+els.localPathBtn.addEventListener("click", submitLocalPath);
+els.localPathInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    submitLocalPath();
+  }
+});
+
+// Init
+(async function init() {
+  await fetchConfig();
+  await fetchJobs();
+})();
