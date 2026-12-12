@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import io
 import itertools
+import json
 import os
 import re
 import threading
@@ -16,7 +17,7 @@ from docx import Document
 from docx.shared import Pt, RGBColor
 from faster_whisper import WhisperModel
 from faster_whisper.utils import _MODELS
-from huggingface_hub import try_to_load_from_cache
+from huggingface_hub import scan_cache_dir, try_to_load_from_cache
 
 SUPPORTED_AUDIO_EXTENSIONS = {
     ".mp3", ".wav", ".wave", ".ogg", ".oga", ".opus", ".m4a", ".m4b", ".m4p",
@@ -47,34 +48,53 @@ def is_allowed_media_extension(ext: str) -> bool:
 
 MODEL_CATALOG = [
     {
-        "id": "tiny",
-        "label": "Tiny — максимально быстрая",
-        "size": "~75 МБ",
-        "description": "Быстрое черновое распознавание для чистой речи",
+        "id": "large-v3-turbo",
+        "label": "Large v3 Turbo — быстрая и точная",
+        "size": "~1.6 ГБ",
+        "priority": 100,
+        "description": "Максимальная точность распознавания при высокой скорости",
     },
     {
-        "id": "base",
-        "label": "Base — быстрая",
-        "size": "~145 МБ",
-        "description": "Быстрая обработка коротких голосовых и простых записей",
+        "id": "large-v3",
+        "label": "Large v3 — максимальное качество",
+        "size": "~3.1 ГБ",
+        "priority": 95,
+        "description": "Флагманская модель для сложной речи и акцентов",
     },
     {
-        "id": "small",
-        "label": "Small — рекомендуется",
-        "size": "~465 МБ",
-        "description": "Лучший баланс скорости и точности для русского и английского",
+        "id": "large-v2",
+        "label": "Large v2 — высокая стабильность",
+        "size": "~3.0 ГБ",
+        "priority": 90,
+        "description": "Проверенная крупная модель для многоязычной речи",
     },
     {
         "id": "medium",
         "label": "Medium — высокая точность",
         "size": "~1.5 ГБ",
-        "description": "Высокая точность для сложной речи, терминов и шума",
+        "priority": 70,
+        "description": "Высокая точность для терминов, лекций и шума",
     },
     {
-        "id": "large-v3-turbo",
-        "label": "Large v3 Turbo — максимальное качество",
-        "size": "~1.6 ГБ",
-        "description": "Максимальная точность распознавания при высокой скорости",
+        "id": "small",
+        "label": "Small — сбалансированная",
+        "size": "~465 МБ",
+        "priority": 50,
+        "description": "Отличный баланс скорости и точности для русского и английского",
+    },
+    {
+        "id": "base",
+        "label": "Base — быстрая",
+        "size": "~145 МБ",
+        "priority": 30,
+        "description": "Быстрая обработка коротких голосовых и простых записей",
+    },
+    {
+        "id": "tiny",
+        "label": "Tiny — максимально быстрая",
+        "size": "~75 МБ",
+        "priority": 15,
+        "description": "Быстрое черновое распознавание для чистой речи",
     },
 ]
 
@@ -139,26 +159,291 @@ def sanitize_filename(name: str) -> str:
     return cleaned or "transcript"
 
 
-def is_model_cached(model_id: str) -> bool:
-    """Return True if the faster-whisper CTranslate2 model is already cached locally."""
-    repo_id = _MODELS.get(model_id)
-    if not repo_id:
+def _format_size_human(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return ""
+    if num_bytes >= 1024 ** 3:
+        return f"{num_bytes / (1024 ** 3):.2f} ГБ"
+    return f"{max(1, round(num_bytes / (1024 ** 2)))} МБ"
+
+
+def is_whisper_ct2_dir(folder: str | Path) -> bool:
+    """Return True if folder contains a valid CTranslate2 Whisper model."""
+    d = Path(folder)
+    if not d.is_dir():
+        return False
+    if not (d / "model.bin").is_file() or not (d / "config.json").is_file():
+        return False
+    has_vocab = (
+        (d / "tokenizer.json").is_file()
+        or (d / "vocabulary.txt").is_file()
+        or (d / "vocabulary.json").is_file()
+    )
+    if not has_vocab:
         return False
     try:
-        cached = try_to_load_from_cache(repo_id, "model.bin")
-        return isinstance(cached, str) and os.path.isfile(cached)
+        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+        return isinstance(cfg, dict) and any(
+            k in cfg for k in ("lang_ids", "suppress_ids", "alignment_heads")
+        )
     except Exception:
         return False
 
 
-def get_models_status() -> list[dict]:
-    """Return model catalog annotated with local download/cache status."""
-    result = []
+def _dir_size_bytes(folder: Path) -> int:
+    total = 0
+    try:
+        for item in folder.iterdir():
+            if item.is_file():
+                total += item.stat().st_size
+    except OSError:
+        pass
+    return total
+
+
+def _infer_model_priority(name: str) -> int:
+    low = name.lower()
+    if "large-v3-turbo" in low or "large_v3_turbo" in low or re.search(r"(^|[-_/])turbo($|[-_/])", low):
+        return 100
+    if "large-v3" in low or "large_v3" in low:
+        return 95
+    if "large-v2" in low or "large_v2" in low:
+        return 90
+    if "large-v1" in low or "large_v1" in low:
+        return 85
+    if "large" in low:
+        return 88
+    if "medium" in low:
+        return 70
+    if "small" in low:
+        return 50
+    if "base" in low:
+        return 30
+    if "tiny" in low:
+        return 15
+    return 75
+
+
+def _infer_display_name(folder: Path) -> str:
+    """Turn snapshot or local directory path into a clean readable model name."""
+    parts = folder.parts
+    for idx, part in enumerate(parts):
+        if part.startswith("models--") and idx + 1 < len(parts) and parts[idx + 1] == "snapshots":
+            raw = part[len("models--") :].replace("--", "/")
+            return raw.split("/")[-1]
+    return folder.name
+
+
+def _default_local_model_search_dirs(extra_dirs: Optional[Iterable[str | Path]] = None) -> list[Path]:
+    candidates: list[Path] = [
+        Path(__file__).resolve().parent / "models",
+        Path.home() / ".cache" / "faster-whisper",
+        Path.home() / ".cache" / "whisper-ctranslate2",
+        Path.home() / "models",
+    ]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "faster-whisper")
+    env_dir = os.environ.get("FASTER_WHISPER_MODELS_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir))
+    if extra_dirs:
+        for d in extra_dirs:
+            if d:
+                candidates.append(Path(d))
+
+    seen: set[Path] = set()
+    result: list[Path] = []
+    for cand in candidates:
+        try:
+            resolved = cand.expanduser().resolve()
+        except Exception:
+            continue
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        result.append(resolved)
+    return result
+
+
+def _walk_whisper_dirs(root: Path, max_depth: int = 3) -> list[Path]:
+    """Find CTranslate2 Whisper directories under root up to max_depth."""
+    skip_names = {".venv", ".git", ".uploads", ".data", "__pycache__", "node_modules", "transcripts"}
+    found: list[Path] = []
+
+    def _scan(cur: Path, depth: int) -> None:
+        if is_whisper_ct2_dir(cur):
+            found.append(cur)
+            return
+        if depth >= max_depth:
+            return
+        try:
+            children = sorted(cur.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for child in children:
+            if not child.is_dir() or child.name in skip_names:
+                continue
+            _scan(child, depth + 1)
+
+    _scan(root, 0)
+    return found
+
+
+def is_model_cached(model_id: str) -> bool:
+    """Return True if the model is locally installed (local folder or HF cache)."""
+    p = Path(model_id)
+    if p.is_dir():
+        return is_whisper_ct2_dir(p)
+
+    repo_id = _MODELS.get(model_id, model_id if "/" in model_id else "")
+    if not repo_id:
+        return False
+    try:
+        cached = try_to_load_from_cache(repo_id, "model.bin")
+        if not (isinstance(cached, str) and os.path.isfile(cached)):
+            return False
+        return is_whisper_ct2_dir(Path(cached).parent)
+    except Exception:
+        return False
+
+
+def discover_models(extra_dirs: Optional[Iterable[str | Path]] = None) -> dict:
+    """
+    Auto-detect pre-installed CTranslate2 Whisper models across HuggingFace cache,
+    the local models/ directory, common caches, and user-configured folders.
+    """
+    repo_to_catalog: dict[str, str] = {}
+    catalog_by_id: dict[str, dict] = {}
     for item in MODEL_CATALOG:
         entry = dict(item)
-        entry["cached"] = is_model_cached(item["id"])
-        result.append(entry)
-    return result
+        entry["cached"] = False
+        entry["source"] = "catalog"
+        entry["local_path"] = ""
+        catalog_by_id[item["id"]] = entry
+        repo_id = _MODELS.get(item["id"])
+        if repo_id:
+            repo_to_catalog[repo_id] = item["id"]
+
+    seen_snapshot_paths: set[Path] = set()
+    extra_installed: list[dict] = []
+
+    # 1. Scan HuggingFace cache for all pre-installed CTranslate2 Whisper models
+    try:
+        cache_info = scan_cache_dir()
+        for repo in cache_info.repos:
+            if repo.repo_type != "model":
+                continue
+            valid_snapshot: Optional[Path] = None
+            for rev in sorted(repo.revisions, key=lambda r: r.last_modified, reverse=True):
+                if is_whisper_ct2_dir(rev.snapshot_path):
+                    valid_snapshot = rev.snapshot_path.resolve()
+                    break
+            if not valid_snapshot:
+                continue
+
+            seen_snapshot_paths.add(valid_snapshot)
+            size_str = _format_size_human(repo.size_on_disk or _dir_size_bytes(valid_snapshot))
+
+            cat_id = repo_to_catalog.get(repo.repo_id)
+            if cat_id and cat_id in catalog_by_id:
+                catalog_by_id[cat_id]["cached"] = True
+                catalog_by_id[cat_id]["source"] = "huggingface"
+                catalog_by_id[cat_id]["local_path"] = str(valid_snapshot)
+                if size_str:
+                    catalog_by_id[cat_id]["size"] = size_str
+            else:
+                short_name = repo.repo_id.split("/")[-1]
+                extra_installed.append(
+                    {
+                        "id": repo.repo_id,
+                        "label": f"{short_name} — найдена в кэше",
+                        "size": size_str or "локально",
+                        "priority": _infer_model_priority(repo.repo_id),
+                        "description": f"Предустановленная модель из HuggingFace ({repo.repo_id})",
+                        "cached": True,
+                        "source": "huggingface",
+                        "local_path": str(valid_snapshot),
+                    }
+                )
+    except Exception:
+        pass
+
+    # Fallback check for catalog models when HF cache dir uses symlinks/custom path
+    for cat_id, entry in catalog_by_id.items():
+        if entry["cached"]:
+            continue
+        repo_id = _MODELS.get(cat_id)
+        if not repo_id:
+            continue
+        try:
+            cached_bin = try_to_load_from_cache(repo_id, "model.bin")
+            if isinstance(cached_bin, str) and os.path.isfile(cached_bin):
+                snap = Path(cached_bin).parent.resolve()
+                if is_whisper_ct2_dir(snap):
+                    seen_snapshot_paths.add(snap)
+                    entry["cached"] = True
+                    entry["source"] = "huggingface"
+                    entry["local_path"] = str(snap)
+                    entry["size"] = _format_size_human(_dir_size_bytes(snap)) or entry["size"]
+        except Exception:
+            pass
+
+    # 2. Scan local models/ and user-configured folders
+    scanned_dirs = _default_local_model_search_dirs(extra_dirs)
+    for root in scanned_dirs:
+        for model_dir in _walk_whisper_dirs(root):
+            resolved = model_dir.resolve()
+            if resolved in seen_snapshot_paths:
+                continue
+            seen_snapshot_paths.add(resolved)
+            display = _infer_display_name(resolved)
+            size_str = _format_size_human(_dir_size_bytes(resolved))
+            extra_installed.append(
+                {
+                    "id": str(resolved),
+                    "label": f"{display} — локальная папка",
+                    "size": size_str or "локально",
+                    "priority": _infer_model_priority(display),
+                    "description": f"Предустановленная модель в папке: {resolved}",
+                    "cached": True,
+                    "source": "local",
+                    "local_path": str(resolved),
+                }
+            )
+
+    all_models = list(catalog_by_id.values()) + extra_installed
+    installed = sorted(
+        [m for m in all_models if m["cached"]],
+        key=lambda m: (-m.get("priority", 0), m["label"].lower()),
+    )
+    available = [m for m in catalog_by_id.values() if not m["cached"]]
+
+    recommended = installed[0]["id"] if installed else "small"
+    return {
+        "models": installed + available,
+        "recommended": recommended,
+        "installed_count": len(installed),
+        "scanned_dirs": [str(d) for d in scanned_dirs],
+    }
+
+
+def get_models_status(extra_dirs: Optional[Iterable[str | Path]] = None) -> list[dict]:
+    """Return all catalog and discovered pre-installed models."""
+    return discover_models(extra_dirs=extra_dirs)["models"]
+
+
+def get_model_display_name(model_id: str) -> str:
+    """Return a clean human-readable model label for UI and logs."""
+    for item in MODEL_CATALOG:
+        if item["id"] == model_id:
+            return item["id"]
+    p = Path(model_id)
+    if p.is_dir():
+        return _infer_display_name(p)
+    if "/" in model_id:
+        return model_id.split("/")[-1]
+    return model_id
 
 
 def inspect_media(file_path: str | Path) -> MediaInfo:
@@ -328,12 +613,24 @@ class ModelManager:
         self._loaded_model: Optional[WhisperModel] = None
 
     def get_model(self, model_id: str) -> WhisperModel:
-        valid_ids = {m["id"] for m in MODEL_CATALOG}
-        if model_id not in valid_ids:
-            raise ValueError(f"Неизвестная модель: {model_id}")
+        p = Path(model_id)
+        is_local_dir = p.is_dir()
+        if is_local_dir:
+            if not is_whisper_ct2_dir(p):
+                raise ValueError(f"Папка не содержит корректную модель Whisper (нужны model.bin и config.json): {p}")
+            load_target = str(p.resolve())
+            local_only = True
+        elif model_id in _MODELS:
+            load_target = model_id
+            local_only = is_model_cached(model_id)
+        elif "/" in model_id and is_model_cached(model_id):
+            load_target = model_id
+            local_only = True
+        else:
+            raise ValueError(f"Неизвестная или ненайденная модель: {model_id}")
 
         with self._lock:
-            if self._loaded_model is not None and self._loaded_name == model_id:
+            if self._loaded_model is not None and self._loaded_name == load_target:
                 return self._loaded_model
 
             # Keep memory clean by holding only the active model at a time
@@ -342,13 +639,14 @@ class ModelManager:
 
             cpu_threads = max(1, min(8, os.cpu_count() or 4))
             model = WhisperModel(
-                model_id,
+                load_target,
                 device="cpu",
                 compute_type="int8",
                 cpu_threads=cpu_threads,
+                local_files_only=local_only,
             )
             self._loaded_model = model
-            self._loaded_name = model_id
+            self._loaded_name = load_target
             return model
 
 
@@ -556,17 +854,18 @@ def transcribe_file(
         raise InterruptedError("Отменено пользователем")
 
     cached = is_model_cached(model_id)
+    display_model = get_model_display_name(model_id)
     if on_status:
         msg = (
-            f"Загрузка модели «{model_id}» в память..."
+            f"Загрузка модели «{display_model}» в память..."
             if cached
-            else f"Скачивание модели «{model_id}» (только при первом запуске)..."
+            else f"Скачивание модели «{display_model}» (только при первом запуске)..."
         )
         on_status(
             "loading_model",
             {
                 "message": msg,
-                "model": model_id,
+                "model": display_model,
                 "cached": cached,
                 "duration": media_info.duration,
                 "media_type": media_info.media_type,

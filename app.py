@@ -26,9 +26,10 @@ from transcriber import (
     LANGUAGE_OPTIONS,
     SUPPORTED_MEDIA_EXTENSIONS,
     build_txt_content,
+    discover_models,
     format_paragraphs,
     format_timestamped_text,
-    get_models_status,
+    get_model_display_name,
     inspect_media,
     is_allowed_media_extension,
     sanitize_filename,
@@ -44,22 +45,182 @@ UPLOAD_DIR = BASE_DIR / ".uploads"
 DATA_DIR = BASE_DIR / ".data"
 TRANSCRIPTS_DIR = BASE_DIR / "transcripts"
 HISTORY_FILE = DATA_DIR / "jobs.json"
+SETTINGS_FILE = DATA_DIR / "settings.json"
 
 for _d in (STATIC_DIR, UPLOAD_DIR, DATA_DIR, TRANSCRIPTS_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
+_SETTINGS_LOCK = threading.Lock()
 
-def unique_output_pair(stem: str) -> tuple[Path, Path]:
-    """Return non-colliding .txt and .docx paths inside TRANSCRIPTS_DIR."""
+
+def _validate_dir(raw_path: str) -> Path:
+    cleaned = raw_path.strip().strip('"').strip("'")
+    if not cleaned:
+        return TRANSCRIPTS_DIR
+    target = Path(cleaned).expanduser()
+    if not target.is_absolute():
+        target = BASE_DIR / target
+    target = target.resolve()
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"Указанный путь является файлом, а не папкой: {target}")
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def _read_settings_locked() -> dict[str, Any]:
+    if SETTINGS_FILE.is_file():
+        try:
+            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def _write_settings_locked(data: dict[str, Any]) -> None:
+    SETTINGS_FILE.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def get_output_dir() -> Path:
+    with _SETTINGS_LOCK:
+        raw = str(_read_settings_locked().get("output_dir") or "").strip()
+    if raw:
+        try:
+            return _validate_dir(raw)
+        except Exception:
+            pass
+    return TRANSCRIPTS_DIR
+
+
+def set_output_dir(raw_path: str) -> Path:
+    target = _validate_dir(raw_path)
+    with _SETTINGS_LOCK:
+        data = _read_settings_locked()
+        data["output_dir"] = str(target)
+        _write_settings_locked(data)
+    return target
+
+
+def get_model_dirs() -> list[str]:
+    with _SETTINGS_LOCK:
+        raw_list = _read_settings_locked().get("model_dirs", [])
+    if not isinstance(raw_list, list):
+        return []
+    return [str(x) for x in raw_list if isinstance(x, str) and x.strip()]
+
+
+def add_model_dir(raw_path: str) -> list[str]:
+    cleaned = raw_path.strip().strip('"').strip("'")
+    if not cleaned:
+        raise ValueError("Укажите путь к папке с моделями.")
+    target = Path(cleaned).expanduser()
+    if not target.is_absolute():
+        target = BASE_DIR / target
+    target = target.resolve()
+    if not target.is_dir():
+        raise ValueError(f"Папка не найдена: {target}")
+    with _SETTINGS_LOCK:
+        data = _read_settings_locked()
+        dirs = [str(x) for x in data.get("model_dirs", []) if isinstance(x, str)]
+        if str(target) not in dirs:
+            dirs.append(str(target))
+        data["model_dirs"] = dirs
+        _write_settings_locked(data)
+    return dirs
+
+
+def remove_model_dir(raw_path: str) -> list[str]:
+    target = str(Path(raw_path.strip()).resolve()) if raw_path.strip() else ""
+    with _SETTINGS_LOCK:
+        data = _read_settings_locked()
+        dirs = [
+            str(x) for x in data.get("model_dirs", [])
+            if isinstance(x, str) and str(x) != raw_path and str(x) != target
+        ]
+        data["model_dirs"] = dirs
+        _write_settings_locked(data)
+    return dirs
+
+
+def _format_saved_path(path: Path) -> str:
+    try:
+        return str(path.relative_to(BASE_DIR))
+    except ValueError:
+        return str(path)
+
+
+def unique_output_pair(stem: str, output_dir: Optional[Path] = None) -> tuple[Path, Path]:
+    """Return non-colliding .txt and .docx paths inside output_dir."""
+    target_dir = output_dir or get_output_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
     safe_stem = sanitize_filename(stem)
-    candidate_txt = TRANSCRIPTS_DIR / f"{safe_stem}.txt"
-    candidate_docx = TRANSCRIPTS_DIR / f"{safe_stem}.docx"
+    candidate_txt = target_dir / f"{safe_stem}.txt"
+    candidate_docx = target_dir / f"{safe_stem}.docx"
     counter = 2
     while candidate_txt.exists() or candidate_docx.exists():
-        candidate_txt = TRANSCRIPTS_DIR / f"{safe_stem} ({counter}).txt"
-        candidate_docx = TRANSCRIPTS_DIR / f"{safe_stem} ({counter}).docx"
+        candidate_txt = target_dir / f"{safe_stem} ({counter}).txt"
+        candidate_docx = target_dir / f"{safe_stem} ({counter}).docx"
         counter += 1
     return candidate_txt, candidate_docx
+
+
+def _run_tk_folder_dialog(initial_dir: str) -> str:
+    """Open native OS folder picker in a dedicated short-lived Tk process."""
+    script = (
+        "import sys, tkinter as tk, tkinter.filedialog as fd\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "root.attributes('-topmost', True)\n"
+        "root.update()\n"
+        "path = fd.askdirectory(initialdir=sys.argv[1], title='Выберите папку для сохранения транскрипций', mustexist=False)\n"
+        "root.destroy()\n"
+        "sys.stdout.buffer.write((path or '').encode('utf-8'))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script, initial_dir],
+        capture_output=True,
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.decode("utf-8", errors="replace").strip()
+
+
+def _run_tk_save_as_dialog(initial_dir: str, initial_file: str, default_ext: str) -> str:
+    """Open native OS Save As dialog in a dedicated short-lived Tk process."""
+    script = (
+        "import sys, tkinter as tk, tkinter.filedialog as fd\n"
+        "root = tk.Tk()\n"
+        "root.withdraw()\n"
+        "root.attributes('-topmost', True)\n"
+        "root.update()\n"
+        "path = fd.asksaveasfilename(\n"
+        "    initialdir=sys.argv[1],\n"
+        "    initialfile=sys.argv[2],\n"
+        "    defaultextension=sys.argv[3],\n"
+        "    title='Сохранить транскрипцию как...',\n"
+        "    filetypes=[\n"
+        "        ('Документ Word (*.docx)', '*.docx'),\n"
+        "        ('Текстовый файл (*.txt)', '*.txt'),\n"
+        "        ('Субтитры (*.srt)', '*.srt'),\n"
+        "        ('Все файлы (*.*)', '*.*'),\n"
+        "    ],\n"
+        ")\n"
+        "root.destroy()\n"
+        "sys.stdout.buffer.write((path or '').encode('utf-8'))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script, initial_dir, initial_file, default_ext],
+        capture_output=True,
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.decode("utf-8", errors="replace").strip()
 
 
 def build_content_disposition(filename: str) -> str:
@@ -164,6 +325,7 @@ class JobManager:
             "id": job["id"],
             "filename": job["filename"],
             "model": job["model"],
+            "model_label": job.get("model_label") or get_model_display_name(job["model"]),
             "language": job["language"],
             "detected_language": job.get("detected_language", ""),
             "status": job["status"],
@@ -173,6 +335,8 @@ class JobManager:
             "media_type": job.get("media_type", "audio"),
             "has_media": bool(job.get("upload_path") and Path(job["upload_path"]).is_file()),
             "auto_save": job.get("auto_save", True),
+            "output_dir": job.get("output_dir", ""),
+            "saved_dir": job.get("saved_dir", ""),
             "saved_files": job.get("saved_files", {}),
             "segment_count": len(job.get("segments", [])),
             "created_at": job.get("created_at", 0.0),
@@ -211,14 +375,17 @@ class JobManager:
         media_type: str,
         duration: float,
         is_external: bool = False,
+        output_dir: Optional[str] = None,
     ) -> dict[str, Any]:
         job_id = uuid.uuid4().hex[:12]
+        resolved_out = str(_validate_dir(output_dir)) if output_dir else str(get_output_dir())
         job = {
             "id": job_id,
             "filename": filename,
             "upload_path": str(upload_path),
             "is_external": is_external,
             "model": model_id,
+            "model_label": get_model_display_name(model_id),
             "language": language,
             "detected_language": "",
             "status": "queued",
@@ -227,6 +394,8 @@ class JobManager:
             "duration": round(duration, 2),
             "media_type": media_type,
             "auto_save": auto_save,
+            "output_dir": resolved_out,
+            "saved_dir": "",
             "saved_files": {},
             "segments": [],
             "text": "",
@@ -306,6 +475,7 @@ class JobManager:
                 model_id = job["model"]
                 language = job["language"]
                 auto_save = job.get("auto_save", True)
+                job_output_dir = job.get("output_dir") or ""
                 filename = job["filename"]
 
             def on_status(stage: str, payload: dict[str, Any]) -> None:
@@ -367,8 +537,10 @@ class JobManager:
                 )
 
                 saved_files: dict[str, str] = {}
+                saved_dir = ""
                 if auto_save:
-                    txt_path, docx_path = unique_output_pair(Path(filename).stem)
+                    target_dir = _validate_dir(job_output_dir) if job_output_dir else get_output_dir()
+                    txt_path, docx_path = unique_output_pair(Path(filename).stem, target_dir)
                     save_txt_document(txt_path, result["segments"], include_timestamps=False)
                     save_docx_document(
                         docx_path,
@@ -378,9 +550,10 @@ class JobManager:
                         duration=result["duration"],
                         include_timestamps=False,
                     )
+                    saved_dir = str(txt_path.parent)
                     saved_files = {
-                        "txt": str(txt_path.relative_to(BASE_DIR)),
-                        "docx": str(docx_path.relative_to(BASE_DIR)),
+                        "txt": _format_saved_path(txt_path),
+                        "docx": _format_saved_path(docx_path),
                     }
 
                 with self._lock:
@@ -399,6 +572,7 @@ class JobManager:
                         cur["duration"] = result["duration"]
                         cur["detected_language"] = result["language"]
                         cur["media_type"] = result["media_type"]
+                        cur["saved_dir"] = saved_dir
                         cur["saved_files"] = saved_files
                         self._save_history_locked()
                         snapshot = dict(cur)
@@ -462,14 +636,101 @@ async def index() -> FileResponse:
 
 @app.get("/api/config")
 async def get_config() -> JSONResponse:
+    extra_dirs = get_model_dirs()
+    disc = await asyncio.to_thread(discover_models, extra_dirs)
     return JSONResponse(
         {
-            "models": get_models_status(),
+            "models": disc["models"],
+            "recommended_model": disc["recommended"],
+            "installed_models_count": disc["installed_count"],
+            "model_dirs": extra_dirs,
+            "scanned_model_dirs": disc["scanned_dirs"],
             "languages": LANGUAGE_OPTIONS,
             "supported_extensions": sorted(SUPPORTED_MEDIA_EXTENSIONS),
             "transcripts_dir": str(TRANSCRIPTS_DIR),
+            "output_dir": str(get_output_dir()),
+            "default_output_dir": str(TRANSCRIPTS_DIR),
         }
     )
+
+
+@app.get("/api/models")
+async def scan_models() -> JSONResponse:
+    extra_dirs = get_model_dirs()
+    disc = await asyncio.to_thread(discover_models, extra_dirs)
+    return JSONResponse(
+        {
+            "models": disc["models"],
+            "recommended_model": disc["recommended"],
+            "installed_models_count": disc["installed_count"],
+            "model_dirs": extra_dirs,
+            "scanned_model_dirs": disc["scanned_dirs"],
+        }
+    )
+
+
+class ModelDirRequest(BaseModel):
+    path: str = ""
+    browse: bool = False
+
+
+@app.post("/api/model-dirs")
+async def add_custom_model_dir(payload: ModelDirRequest) -> JSONResponse:
+    raw = payload.path
+    if payload.browse:
+        initial = str(BASE_DIR)
+        raw = await asyncio.to_thread(_run_tk_folder_dialog, initial)
+        if not raw:
+            extra_dirs = get_model_dirs()
+            disc = await asyncio.to_thread(discover_models, extra_dirs)
+            return JSONResponse({"cancelled": True, "model_dirs": extra_dirs, **disc})
+    try:
+        dirs = await asyncio.to_thread(add_model_dir, raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    disc = await asyncio.to_thread(discover_models, dirs)
+    return JSONResponse({"cancelled": False, "model_dirs": dirs, **disc})
+
+
+@app.delete("/api/model-dirs")
+async def delete_custom_model_dir(path: str = Query(...)) -> JSONResponse:
+    dirs = await asyncio.to_thread(remove_model_dir, path)
+    disc = await asyncio.to_thread(discover_models, dirs)
+    return JSONResponse({"model_dirs": dirs, **disc})
+
+
+class SettingsUpdateRequest(BaseModel):
+    output_dir: str = ""
+
+
+@app.post("/api/settings")
+async def update_settings(payload: SettingsUpdateRequest) -> JSONResponse:
+    try:
+        target = await asyncio.to_thread(set_output_dir, payload.output_dir)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Некорректная папка: {exc}") from exc
+    return JSONResponse({"output_dir": str(target), "default_output_dir": str(TRANSCRIPTS_DIR)})
+
+
+class BrowseFolderRequest(BaseModel):
+    apply: bool = True
+
+
+@app.post("/api/browse-folder")
+async def browse_output_folder(payload: BrowseFolderRequest | None = None) -> JSONResponse:
+    apply_choice = True if payload is None else payload.apply
+    current_dir = str(get_output_dir())
+    selected = await asyncio.to_thread(_run_tk_folder_dialog, current_dir)
+    if not selected:
+        return JSONResponse({"cancelled": True, "path": "", "output_dir": current_dir})
+    try:
+        target = await asyncio.to_thread(
+            set_output_dir if apply_choice else _validate_dir,
+            selected,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Не удалось выбрать папку: {exc}") from exc
+    return JSONResponse({"cancelled": False, "path": str(target), "output_dir": str(target)})
 
 
 @app.get("/api/jobs")
@@ -483,6 +744,7 @@ async def upload_and_transcribe(
     model: str = Form("small"),
     language: str = Form("auto"),
     auto_save: bool = Form(True),
+    output_dir: str = Form(""),
 ) -> JSONResponse:
     orig_name = Path(file.filename or "audio.wav").name
     ext = Path(orig_name).suffix.lower()
@@ -517,6 +779,11 @@ async def upload_and_transcribe(
             pass
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    try:
+        validated_out_dir = str(_validate_dir(output_dir)) if output_dir.strip() else None
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Некорректная папка сохранения: {exc}") from exc
+
     job = job_manager.create_job(
         filename=orig_name,
         upload_path=dest_path,
@@ -525,6 +792,7 @@ async def upload_and_transcribe(
         auto_save=auto_save,
         media_type=media_info.media_type,
         duration=media_info.duration,
+        output_dir=validated_out_dir,
     )
     return JSONResponse({"job": job})
 
@@ -536,6 +804,7 @@ async def upload_raw_and_transcribe(
     model: str = Query("small"),
     language: str = Query("auto"),
     auto_save: bool = Query(True),
+    output_dir: str = Query(""),
 ) -> JSONResponse:
     """Single-pass streaming upload without %TEMP% spooling or size limits (ideal for 2+ hour files)."""
     orig_name = Path(filename).name
@@ -574,6 +843,11 @@ async def upload_raw_and_transcribe(
             pass
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    try:
+        validated_out_dir = str(_validate_dir(output_dir)) if output_dir.strip() else None
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Некорректная папка сохранения: {exc}") from exc
+
     job = job_manager.create_job(
         filename=orig_name,
         upload_path=dest_path,
@@ -582,6 +856,7 @@ async def upload_raw_and_transcribe(
         auto_save=auto_save,
         media_type=media_info.media_type,
         duration=media_info.duration,
+        output_dir=validated_out_dir,
     )
     return JSONResponse({"job": job})
 
@@ -591,6 +866,7 @@ class LocalPathRequest(BaseModel):
     model: str = "small"
     language: str = "auto"
     auto_save: bool = True
+    output_dir: str = ""
 
 
 @app.post("/api/transcribe-path")
@@ -611,6 +887,11 @@ async def transcribe_local_path(payload: LocalPathRequest) -> JSONResponse:
         )
 
     try:
+        validated_out_dir = str(_validate_dir(payload.output_dir)) if payload.output_dir.strip() else None
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Некорректная папка сохранения: {exc}") from exc
+
+    try:
         media_info = await asyncio.to_thread(inspect_media, src)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -624,6 +905,7 @@ async def transcribe_local_path(payload: LocalPathRequest) -> JSONResponse:
         media_type=media_info.media_type,
         duration=media_info.duration,
         is_external=True,
+        output_dir=validated_out_dir,
     )
     return JSONResponse({"job": job})
 
@@ -750,16 +1032,183 @@ async def export_job(
     )
 
 
+class SaveJobRequest(BaseModel):
+    browse: bool = True
+    fmt: str = "docx"
+    timestamps: bool = False
+    target_dir: str = ""
+    custom_text: Optional[str] = None
+
+
+def _write_single_export_file(
+    dest_path: Path,
+    job: dict[str, Any],
+    fmt: str,
+    timestamps: bool,
+    custom_text: Optional[str],
+) -> None:
+    from docx import Document
+    from docx.shared import Pt, RGBColor
+    from transcriber import format_srt, format_timestamp
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    segments = job.get("segments", [])
+
+    if fmt == "srt":
+        dest_path.write_text(format_srt(segments), encoding="utf-8")
+        return
+
+    if fmt == "txt":
+        content = (
+            custom_text
+            if custom_text is not None
+            else build_txt_content(segments, include_timestamps=timestamps)
+        )
+        dest_path.write_text(content, encoding="utf-8")
+        return
+
+    # docx
+    if custom_text is None:
+        save_docx_document(
+            dest_path,
+            segments,
+            source_filename=job["filename"],
+            language=job.get("detected_language") or job.get("language"),
+            duration=job.get("duration"),
+            include_timestamps=timestamps,
+        )
+        return
+
+    doc = Document()
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = "Calibri"
+    normal_style.font.size = Pt(11.5)
+    heading = doc.add_heading(job["filename"] or "Расшифровка", level=1)
+    for run in heading.runs:
+        run.font.name = "Calibri"
+
+    meta_parts = []
+    lang = job.get("detected_language") or job.get("language")
+    dur = job.get("duration")
+    if lang:
+        meta_parts.append(f"Язык: {lang}")
+    if dur:
+        meta_parts.append(f"Длительность: {format_timestamp(dur)}")
+    if meta_parts:
+        mp = doc.add_paragraph(" • ".join(meta_parts))
+        for run in mp.runs:
+            run.font.size = Pt(9.5)
+            run.font.color.rgb = RGBColor(110, 118, 129)
+
+    for block in custom_text.split("\n\n"):
+        if block.strip():
+            p = doc.add_paragraph(block.strip())
+            p.paragraph_format.space_after = Pt(8)
+    doc.save(str(dest_path))
+
+
+@app.post("/api/jobs/{job_id}/save")
+async def save_job_to_disk(job_id: str, payload: SaveJobRequest) -> JSONResponse:
+    job = job_manager.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Задача не найдена")
+
+    stem = sanitize_filename(Path(job["filename"]).stem)
+    req_fmt = payload.fmt.lower()
+    if req_fmt not in ("txt", "docx", "srt"):
+        raise HTTPException(status_code=400, detail="Поддерживаются форматы txt, docx, srt")
+
+    if payload.browse:
+        initial_dir = str(get_output_dir())
+        initial_file = f"{stem}.{req_fmt}"
+        chosen = await asyncio.to_thread(
+            _run_tk_save_as_dialog,
+            initial_dir,
+            initial_file,
+            f".{req_fmt}",
+        )
+        if not chosen:
+            return JSONResponse({"cancelled": True, "path": ""})
+        dest_path = Path(chosen)
+        ext_fmt = dest_path.suffix.lower().lstrip(".")
+        fmt_to_write = ext_fmt if ext_fmt in ("txt", "docx", "srt") else req_fmt
+        if dest_path.suffix.lower() != f".{fmt_to_write}":
+            dest_path = dest_path.with_suffix(f".{fmt_to_write}")
+        await asyncio.to_thread(
+            _write_single_export_file,
+            dest_path,
+            job,
+            fmt_to_write,
+            payload.timestamps,
+            payload.custom_text,
+        )
+        return JSONResponse(
+            {
+                "cancelled": False,
+                "path": str(dest_path),
+                "dir": str(dest_path.parent),
+            }
+        )
+
+    # Save directly to target_dir (or configured output_dir) without dialog
+    try:
+        target_dir = _validate_dir(payload.target_dir) if payload.target_dir.strip() else get_output_dir()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Некорректная папка: {exc}") from exc
+
+    txt_path, docx_path = unique_output_pair(stem, target_dir)
+    await asyncio.to_thread(
+        _write_single_export_file,
+        txt_path,
+        job,
+        "txt",
+        payload.timestamps,
+        payload.custom_text,
+    )
+    await asyncio.to_thread(
+        _write_single_export_file,
+        docx_path,
+        job,
+        "docx",
+        payload.timestamps,
+        payload.custom_text,
+    )
+    saved_files = {
+        "txt": _format_saved_path(txt_path),
+        "docx": _format_saved_path(docx_path),
+    }
+    return JSONResponse(
+        {
+            "cancelled": False,
+            "dir": str(target_dir),
+            "saved_files": saved_files,
+        }
+    )
+
+
+class OpenFolderRequest(BaseModel):
+    path: str = ""
+
+
 @app.post("/api/open-transcripts")
-async def open_transcripts_folder() -> JSONResponse:
-    TRANSCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-    if sys.platform.startswith("win"):
-        os.startfile(str(TRANSCRIPTS_DIR))  # type: ignore[attr-defined]
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", str(TRANSCRIPTS_DIR)])
+async def open_transcripts_folder(payload: OpenFolderRequest | None = None) -> JSONResponse:
+    raw = (payload.path if payload else "").strip()
+    if raw:
+        try:
+            target = _validate_dir(raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:
-        subprocess.Popen(["xdg-open", str(TRANSCRIPTS_DIR)])
-    return JSONResponse({"ok": True, "path": str(TRANSCRIPTS_DIR)})
+        target = get_output_dir()
+        target.mkdir(parents=True, exist_ok=True)
+
+    if sys.platform.startswith("win"):
+        os.startfile(str(target))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(target)])
+    else:
+        subprocess.Popen(["xdg-open", str(target)])
+    return JSONResponse({"ok": True, "path": str(target)})
 
 
 def find_free_port(preferred: int = 8765) -> int:
@@ -785,7 +1234,7 @@ def main() -> None:
     port = args.port or find_free_port(8765)
     url = f"http://{args.host}:{port}"
     print(f"Сервер запущен: {url}")
-    print(f"Документы сохраняются в: {TRANSCRIPTS_DIR}")
+    print(f"Документы сохраняются в: {get_output_dir()}")
 
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()

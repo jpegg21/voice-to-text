@@ -22,8 +22,14 @@ const els = {
   localPathBtn: document.getElementById("local-path-btn"),
   modelSelect: document.getElementById("model-select"),
   modelHint: document.getElementById("model-hint"),
+  modelDirsList: document.getElementById("model-dirs-list"),
+  refreshModelsBtn: document.getElementById("refresh-models-btn"),
+  addModelDirBtn: document.getElementById("add-model-dir-btn"),
   languageSelect: document.getElementById("language-select"),
   autoSaveCheckbox: document.getElementById("auto-save-checkbox"),
+  outputDirInput: document.getElementById("output-dir-input"),
+  browseFolderBtn: document.getElementById("browse-folder-btn"),
+  resetFolderBtn: document.getElementById("reset-folder-btn"),
   openFolderBtn: document.getElementById("open-folder-btn"),
   bannerOpenFolderBtn: document.getElementById("banner-open-folder-btn"),
   jobsCount: document.getElementById("jobs-count"),
@@ -52,6 +58,7 @@ const els = {
   searchCount: document.getElementById("search-count"),
   includeTsCheckbox: document.getElementById("include-ts-checkbox"),
   copyBtn: document.getElementById("copy-btn"),
+  saveAsBtn: document.getElementById("save-as-btn"),
   dlTxtBtn: document.getElementById("dl-txt-btn"),
   dlDocxBtn: document.getElementById("dl-docx-btn"),
   dlSrtBtn: document.getElementById("dl-srt-btn"),
@@ -150,25 +157,81 @@ function formatTimestampedClient(segments) {
     .join("\n");
 }
 
+function renderModelsDropdown(data, preferredModel = "") {
+  const prevModel = preferredModel || els.modelSelect.value || localStorage.getItem("selectedModel") || data.recommended_model || "small";
+  els.modelSelect.innerHTML = "";
+
+  const installed = (data.models || []).filter((m) => m.cached);
+  const available = (data.models || []).filter((m) => !m.cached);
+
+  if (installed.length) {
+    const grp = document.createElement("optgroup");
+    grp.label = `✓ Найдены на ПК (${installed.length})`;
+    for (const m of installed) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = `✓ ${m.label} (${m.size})`;
+      grp.appendChild(opt);
+    }
+    els.modelSelect.appendChild(grp);
+  }
+
+  if (available.length) {
+    const grp = document.createElement("optgroup");
+    grp.label = "Доступны для скачивания";
+    for (const m of available) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = `${m.label} (${m.size})`;
+      grp.appendChild(opt);
+    }
+    els.modelSelect.appendChild(grp);
+  }
+
+  if ([...els.modelSelect.options].some((o) => o.value === prevModel)) {
+    els.modelSelect.value = prevModel;
+  } else if (data.recommended_model && [...els.modelSelect.options].some((o) => o.value === data.recommended_model)) {
+    els.modelSelect.value = data.recommended_model;
+  }
+  updateModelHint();
+  renderModelDirsChips(data.model_dirs || []);
+}
+
+function renderModelDirsChips(dirs) {
+  els.modelDirsList.innerHTML = "";
+  if (!dirs || !dirs.length) {
+    els.modelDirsList.classList.add("hidden");
+    return;
+  }
+  els.modelDirsList.classList.remove("hidden");
+  for (const dir of dirs) {
+    const chip = document.createElement("div");
+    chip.className = "model-dir-chip";
+    chip.title = dir;
+
+    const txt = document.createElement("span");
+    txt.textContent = `📁 ${dir}`;
+
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.textContent = "✕";
+    rm.title = "Убрать папку из поиска";
+    rm.addEventListener("click", () => removeModelDir(dir));
+
+    chip.appendChild(txt);
+    chip.appendChild(rm);
+    els.modelDirsList.appendChild(chip);
+  }
+}
+
 async function fetchConfig() {
   const res = await fetch("/api/config");
   if (!res.ok) return;
   const data = await res.json();
   state.config = data;
 
-  const prevModel = els.modelSelect.value || localStorage.getItem("selectedModel") || "small";
-  els.modelSelect.innerHTML = "";
-  for (const m of data.models) {
-    const opt = document.createElement("option");
-    opt.value = m.id;
-    const mark = m.cached ? "✓ скачана" : m.size;
-    opt.textContent = `${m.label} (${mark})`;
-    els.modelSelect.appendChild(opt);
-  }
-  if ([...els.modelSelect.options].some((o) => o.value === prevModel)) {
-    els.modelSelect.value = prevModel;
-  }
-  updateModelHint();
+  const userSavedModel = localStorage.getItem("selectedModel");
+  renderModelsDropdown(data, userSavedModel || data.recommended_model || "small");
 
   const prevLang = els.languageSelect.value || localStorage.getItem("selectedLang") || "auto";
   els.languageSelect.innerHTML = "";
@@ -181,15 +244,67 @@ async function fetchConfig() {
   if ([...els.languageSelect.options].some((o) => o.value === prevLang)) {
     els.languageSelect.value = prevLang;
   }
+
+  if (data.output_dir && document.activeElement !== els.outputDirInput) {
+    els.outputDirInput.value = data.output_dir;
+  }
 }
 
 function updateModelHint() {
   if (!state.config) return;
   const m = state.config.models.find((x) => x.id === els.modelSelect.value);
   if (!m) return;
-  els.modelHint.textContent = m.cached
-    ? `${m.description} • Готова к работе офлайн.`
+  const count = state.config.installed_models_count ?? state.config.models.filter((x) => x.cached).length;
+  const prefix = m.cached
+    ? `${m.description} • Готова офлайн.`
     : `${m.description} • Скачается (${m.size}) при первом запуске.`;
+  els.modelHint.textContent = count > 0
+    ? `${prefix} Найдено моделей на ПК: ${count}.`
+    : prefix;
+}
+
+async function refreshModels(showNotification = true) {
+  const res = await fetch("/api/models");
+  if (!res.ok) return;
+  const data = await res.json();
+  state.config = { ...(state.config || {}), ...data };
+  renderModelsDropdown(state.config);
+  if (showNotification) {
+    showToast(`Найдено предустановленных моделей: ${data.installed_count}`);
+  }
+}
+
+async function addModelDirDialog() {
+  els.addModelDirBtn.disabled = true;
+  try {
+    const res = await fetch("/api/model-dirs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ browse: true }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast(data.detail || "Не удалось добавить папку с моделями");
+      return;
+    }
+    if (!data.cancelled) {
+      state.config = { ...(state.config || {}), ...data };
+      renderModelsDropdown(state.config, data.recommended);
+      showToast(`Найдено моделей на ПК: ${data.installed_count}`);
+    }
+  } finally {
+    els.addModelDirBtn.disabled = false;
+  }
+}
+
+async function removeModelDir(dirPath) {
+  const res = await fetch(`/api/model-dirs?path=${encodeURIComponent(dirPath)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) return;
+  const data = await res.json();
+  state.config = { ...(state.config || {}), ...data };
+  renderModelsDropdown(state.config);
 }
 
 async function fetchJobs() {
@@ -280,6 +395,7 @@ function updateJobSummaryInList(job) {
     duration: job.duration || 0,
     media_type: job.media_type || "audio",
     has_media: Boolean(job.has_media),
+    saved_dir: job.saved_dir || "",
     saved_files: job.saved_files || {},
     segment_count: (job.segments || []).length,
     created_at: job.created_at || Date.now() / 1000,
@@ -446,7 +562,7 @@ function renderWorkspace(reloadPlayer) {
   els.jobMediaBadge.textContent = job.media_type === "video" ? "ВИДЕО" : "АУДИО";
   els.jobFilename.textContent = job.filename;
 
-  const metaParts = [`Модель: ${job.model}`];
+  const metaParts = [`Модель: ${job.model_label || job.model}`];
   if (job.duration > 0) metaParts.push(`Длительность: ${formatDuration(job.duration)}`);
   if (job.detected_language) metaParts.push(`Язык: ${job.detected_language.toUpperCase()}`);
   if (job.segments && job.segments.length) metaParts.push(`Фраз: ${job.segments.length}`);
@@ -562,6 +678,7 @@ function renderTranscriptViews() {
 
   const hasContent = segments.length > 0 || Boolean(displayText);
   els.copyBtn.disabled = !hasContent;
+  els.saveAsBtn.disabled = !hasContent;
   els.dlTxtBtn.disabled = !hasContent;
   els.dlDocxBtn.disabled = !hasContent;
   els.dlSrtBtn.disabled = segments.length === 0;
@@ -601,13 +718,14 @@ function formatBytes(bytes) {
   return `${val.toFixed(idx >= 2 ? 1 : 0)} ${units[idx]}`;
 }
 
-function uploadSingleFileRaw(file, model, language, autoSave) {
+function uploadSingleFileRaw(file, model, language, autoSave, outputDir) {
   return new Promise((resolve, reject) => {
     const params = new URLSearchParams({
       filename: file.name,
       model,
       language,
       auto_save: String(autoSave),
+      output_dir: outputDir || "",
     });
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `/api/transcribe-raw?${params.toString()}`);
@@ -651,12 +769,13 @@ async function uploadFiles(fileList) {
   const model = els.modelSelect.value || "small";
   const language = els.languageSelect.value || "auto";
   const autoSave = els.autoSaveCheckbox.checked;
+  const outputDir = els.outputDirInput.value.trim();
 
   let firstJobId = null;
   try {
     for (const file of files) {
       try {
-        const payload = await uploadSingleFileRaw(file, model, language, autoSave);
+        const payload = await uploadSingleFileRaw(file, model, language, autoSave, outputDir);
         updateJobSummaryInList(payload.job);
         if (!firstJobId) firstJobId = payload.job.id;
       } catch (err) {
@@ -681,13 +800,20 @@ async function submitLocalPath() {
   const model = els.modelSelect.value || "small";
   const language = els.languageSelect.value || "auto";
   const autoSave = els.autoSaveCheckbox.checked;
+  const outputDir = els.outputDirInput.value.trim();
 
   els.localPathBtn.disabled = true;
   try {
     const res = await fetch("/api/transcribe-path", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: rawPath, model, language, auto_save: autoSave }),
+      body: JSON.stringify({
+        path: rawPath,
+        model,
+        language,
+        auto_save: autoSave,
+        output_dir: outputDir,
+      }),
     });
     const payload = await res.json();
     if (!res.ok) {
@@ -759,10 +885,98 @@ function downloadExport(fmt) {
   link.remove();
 }
 
-async function openTranscriptsFolder() {
-  const res = await fetch("/api/open-transcripts", { method: "POST" });
+async function openTranscriptsFolder(customPath = "") {
+  const res = await fetch("/api/open-transcripts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: customPath || "" }),
+  });
   if (res.ok) {
-    showToast("Папка transcripts открыта");
+    showToast("Папка сохранения открыта");
+  } else {
+    const payload = await res.json().catch(() => ({}));
+    showToast(payload.detail || "Не удалось открыть папку");
+  }
+}
+
+async function saveOutputDirSetting(rawDir) {
+  try {
+    const res = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ output_dir: rawDir }),
+    });
+    const payload = await res.json();
+    if (!res.ok) {
+      showToast(payload.detail || "Некорректный путь к папке");
+      if (state.config?.output_dir) {
+        els.outputDirInput.value = state.config.output_dir;
+      }
+      return;
+    }
+    els.outputDirInput.value = payload.output_dir;
+    if (state.config) state.config.output_dir = payload.output_dir;
+    showToast(`Папка сохранения: ${payload.output_dir}`);
+  } catch {
+    showToast("Ошибка сохранения настройки папки");
+  }
+}
+
+async function browseOutputFolder() {
+  els.browseFolderBtn.disabled = true;
+  try {
+    const res = await fetch("/api/browse-folder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ apply: true }),
+    });
+    const payload = await res.json();
+    if (!res.ok) {
+      showToast(payload.detail || "Не удалось открыть выбор папки");
+      return;
+    }
+    if (!payload.cancelled && payload.output_dir) {
+      els.outputDirInput.value = payload.output_dir;
+      if (state.config) state.config.output_dir = payload.output_dir;
+      showToast(`Выбрана папка: ${payload.output_dir}`);
+    }
+  } catch {
+    showToast("Ошибка диалога выбора папки");
+  } finally {
+    els.browseFolderBtn.disabled = false;
+  }
+}
+
+async function saveJobAsDialog() {
+  if (!state.activeJobId || !state.activeJob) return;
+  const ts = els.includeTsCheckbox.checked;
+  const customKey = `${state.activeJob.id}:${ts ? "ts" : "plain"}`;
+  const customText = state.editedTextByJob[customKey] !== undefined ? els.textarea.value : null;
+
+  els.saveAsBtn.disabled = true;
+  try {
+    const res = await fetch(`/api/jobs/${state.activeJobId}/save`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        browse: true,
+        fmt: "docx",
+        timestamps: ts,
+        custom_text: customText,
+      }),
+    });
+    const payload = await res.json();
+    if (!res.ok) {
+      showToast(payload.detail || "Ошибка сохранения");
+      return;
+    }
+    if (!payload.cancelled && payload.path) {
+      showToast(`Сохранено: ${payload.path}`);
+    }
+  } catch {
+    showToast("Ошибка при сохранении файла");
+  } finally {
+    els.saveAsBtn.disabled = false;
   }
 }
 
@@ -821,6 +1035,9 @@ els.modelSelect.addEventListener("change", () => {
   updateModelHint();
 });
 
+els.refreshModelsBtn.addEventListener("click", () => refreshModels(true));
+els.addModelDirBtn.addEventListener("click", addModelDirDialog);
+
 els.languageSelect.addEventListener("change", () => {
   localStorage.setItem("selectedLang", els.languageSelect.value);
 });
@@ -855,11 +1072,25 @@ els.textarea.addEventListener("input", () => {
 });
 
 els.copyBtn.addEventListener("click", copyTranscript);
+els.saveAsBtn.addEventListener("click", saveJobAsDialog);
 els.dlTxtBtn.addEventListener("click", () => downloadExport("txt"));
 els.dlDocxBtn.addEventListener("click", () => downloadExport("docx"));
 els.dlSrtBtn.addEventListener("click", () => downloadExport("srt"));
-els.openFolderBtn.addEventListener("click", openTranscriptsFolder);
-els.bannerOpenFolderBtn.addEventListener("click", openTranscriptsFolder);
+els.openFolderBtn.addEventListener("click", () => openTranscriptsFolder(els.outputDirInput.value.trim()));
+els.bannerOpenFolderBtn.addEventListener("click", () => openTranscriptsFolder(state.activeJob?.saved_dir || ""));
+
+els.browseFolderBtn.addEventListener("click", browseOutputFolder);
+els.resetFolderBtn.addEventListener("click", () => saveOutputDirSetting(""));
+els.outputDirInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    saveOutputDirSetting(els.outputDirInput.value);
+    els.outputDirInput.blur();
+  }
+});
+els.outputDirInput.addEventListener("change", () => {
+  saveOutputDirSetting(els.outputDirInput.value);
+});
 
 els.cancelJobBtn.addEventListener("click", async () => {
   if (!state.activeJobId) return;

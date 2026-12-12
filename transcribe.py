@@ -31,8 +31,7 @@ def main() -> int:
     parser.add_argument(
         "--model",
         default="small",
-        choices=["tiny", "base", "small", "medium", "large-v3-turbo"],
-        help="Модель Whisper (по умолчанию: small)",
+        help="Модель Whisper (tiny, base, small, medium, large-v3, large-v3-turbo, repo/id или путь к папке)",
     )
     parser.add_argument(
         "--language",

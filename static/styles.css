@@ -192,6 +192,78 @@ html, body {
   margin-bottom: 4px;
 }
 
+.field-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.field-header label {
+  margin-bottom: 0;
+}
+
+.field-actions {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.mini-btn {
+  background: var(--bg);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.mini-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.model-dirs-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.model-dir-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  max-width: 100%;
+}
+
+.model-dir-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-dir-chip button {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 11px;
+}
+
+.model-dir-chip button:hover {
+  color: var(--danger);
+}
+
 .field select {
   width: 100%;
   background: var(--bg);
@@ -204,6 +276,28 @@ html, body {
 }
 
 .field select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.folder-picker-row {
+  display: flex;
+  gap: 5px;
+}
+
+.folder-picker-row input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-family: inherit;
+}
+
+.folder-picker-row input:focus {
   outline: none;
   border-color: var(--accent);
 }

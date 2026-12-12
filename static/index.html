@@ -45,9 +45,16 @@
 
       <section class="panel settings-panel">
         <div class="field">
-          <label for="model-select">Модель распознавания</label>
+          <div class="field-header">
+            <label for="model-select">Модель распознавания</label>
+            <div class="field-actions">
+              <button id="refresh-models-btn" type="button" class="mini-btn" title="Найти предустановленные модели на ПК">🔄</button>
+              <button id="add-model-dir-btn" type="button" class="mini-btn" title="Добавить папку с моделями">+ Папка</button>
+            </div>
+          </div>
           <select id="model-select"></select>
           <div id="model-hint" class="field-hint"></div>
+          <div id="model-dirs-list" class="model-dirs-list hidden"></div>
         </div>
 
         <div class="field">
@@ -57,13 +64,22 @@
 
         <label class="checkbox-row">
           <input id="auto-save-checkbox" type="checkbox" checked>
-          <span>Автосохранение в папку <code>transcripts/</code> (.txt и .docx)</span>
+          <span>Автосохранение (.txt и .docx)</span>
         </label>
+
+        <div class="field">
+          <label for="output-dir-input">Папка для сохранения</label>
+          <div class="folder-picker-row">
+            <input id="output-dir-input" type="text" placeholder="transcripts">
+            <button id="browse-folder-btn" type="button" class="btn btn-secondary btn-sm" title="Выбрать папку на ПК">Обзор...</button>
+            <button id="reset-folder-btn" type="button" class="btn btn-secondary btn-sm" title="Сбросить на папку по умолчанию">↺</button>
+          </div>
+        </div>
       </section>
 
       <div class="sidebar-footer-actions">
         <button id="open-folder-btn" type="button" class="btn btn-secondary btn-full">
-          📁 Открыть папку с документами
+          📁 Открыть папку сохранения
         </button>
       </div>
 
@@ -156,6 +172,9 @@
             </label>
             <button id="copy-btn" type="button" class="btn btn-primary">
               📋 Копировать текст
+            </button>
+            <button id="save-as-btn" type="button" class="btn btn-secondary btn-sm" title="Выбрать любую папку и формат на ПК">
+              💾 Сохранить как...
             </button>
             <div class="download-group">
               <button id="dl-txt-btn" type="button" class="btn btn-secondary btn-sm">.TXT</button>
