@@ -26,9 +26,11 @@ from transcriber import (
     LANGUAGE_OPTIONS,
     SUPPORTED_MEDIA_EXTENSIONS,
     build_txt_content,
+    detect_compute_devices,
     discover_models,
     format_paragraphs,
     format_timestamped_text,
+    get_device_display_name,
     get_model_display_name,
     inspect_media,
     is_allowed_media_extension,
@@ -144,6 +146,29 @@ def remove_model_dir(raw_path: str) -> list[str]:
         data["model_dirs"] = dirs
         _write_settings_locked(data)
     return dirs
+
+
+def get_preferred_device(dev_info: Optional[dict] = None) -> str:
+    info = dev_info or detect_compute_devices()
+    valid_ids = {d["id"] for d in info["devices"]}
+    with _SETTINGS_LOCK:
+        saved = str(_read_settings_locked().get("device") or "").strip()
+    if saved and saved in valid_ids:
+        return saved
+    return info["recommended"]
+
+
+def set_preferred_device(device_id: str) -> str:
+    info = detect_compute_devices()
+    valid_ids = {d["id"] for d in info["devices"]}
+    cleaned = device_id.strip()
+    if cleaned not in valid_ids:
+        raise ValueError(f"Устройство недоступно: {device_id}")
+    with _SETTINGS_LOCK:
+        data = _read_settings_locked()
+        data["device"] = cleaned
+        _write_settings_locked(data)
+    return cleaned
 
 
 def _format_saved_path(path: Path) -> str:
@@ -270,7 +295,7 @@ class JobManager:
             if isinstance(raw, list):
                 for item in raw:
                     if isinstance(item, dict) and item.get("id"):
-                        if item.get("status") in ("queued", "inspecting", "loading_model", "transcribing"):
+                        if item.get("status") in ("queued", "inspecting", "loading_model", "transcribing", "cancelling"):
                             item["status"] = "cancelled"
                             item["message"] = "Прервано при закрытии приложения"
                         self._jobs[item["id"]] = item
@@ -324,14 +349,25 @@ class JobManager:
         return {
             "id": job["id"],
             "filename": job["filename"],
+            "device": job.get("device", "cpu"),
+            "device_label": job.get("device_label") or get_device_display_name(job.get("device", "cpu")),
             "model": job["model"],
-            "model_label": job.get("model_label") or get_model_display_name(job["model"]),
+            "model_label": job.get("model_label") or get_model_display_name(
+                job["model"], backend=job.get("device", "cpu")
+            ),
             "language": job["language"],
             "detected_language": job.get("detected_language", ""),
             "status": job["status"],
             "message": job.get("message", ""),
             "progress": job.get("progress", 0.0),
             "duration": job.get("duration", 0.0),
+            "processed_seconds": job.get("processed_seconds", 0.0),
+            "elapsed_seconds": job.get("elapsed_seconds", 0.0),
+            "eta_seconds": job.get("eta_seconds"),
+            "speed_x": job.get("speed_x"),
+            "started_at": job.get("started_at", 0.0),
+            "transcribe_started_at": job.get("transcribe_started_at", 0.0),
+            "finished_at": job.get("finished_at", 0.0),
             "media_type": job.get("media_type", "audio"),
             "has_media": bool(job.get("upload_path") and Path(job["upload_path"]).is_file()),
             "auto_save": job.get("auto_save", True),
@@ -376,22 +412,33 @@ class JobManager:
         duration: float,
         is_external: bool = False,
         output_dir: Optional[str] = None,
+        device: str = "cpu",
     ) -> dict[str, Any]:
         job_id = uuid.uuid4().hex[:12]
         resolved_out = str(_validate_dir(output_dir)) if output_dir else str(get_output_dir())
+        backend = "vulkan" if device.startswith("vulkan") else "cpu"
         job = {
             "id": job_id,
             "filename": filename,
             "upload_path": str(upload_path),
             "is_external": is_external,
+            "device": device,
+            "device_label": get_device_display_name(device),
             "model": model_id,
-            "model_label": get_model_display_name(model_id),
+            "model_label": get_model_display_name(model_id, backend=backend),
             "language": language,
             "detected_language": "",
             "status": "queued",
             "message": "В очереди на распознавание...",
             "progress": 0.0,
             "duration": round(duration, 2),
+            "processed_seconds": 0.0,
+            "elapsed_seconds": 0.0,
+            "eta_seconds": None,
+            "speed_x": None,
+            "started_at": 0.0,
+            "transcribe_started_at": 0.0,
+            "finished_at": 0.0,
             "media_type": media_type,
             "auto_save": auto_save,
             "output_dir": resolved_out,
@@ -411,25 +458,51 @@ class JobManager:
         self._task_queue.put(job_id)
         return self.get_job(job_id)  # type: ignore[return-value]
 
-    def cancel_job(self, job_id: str) -> bool:
+    def cancel_job(self, job_id: str) -> Optional[dict[str, Any]]:
+        broadcast_event: Optional[str] = None
+        broadcast_payload: Optional[dict[str, Any]] = None
+
         with self._lock:
             job = self._jobs.get(job_id)
             if not job:
-                return False
+                return None
             ev = self._cancel_events.get(job_id)
             if ev:
                 ev.set()
-            if job["status"] == "queued":
+
+            cur_status = job.get("status", "")
+            if cur_status == "queued":
                 job["status"] = "cancelled"
-                job["message"] = "Отменено пользователем"
+                job["message"] = "Остановлено пользователем"
+                job["eta_seconds"] = None
+                job["finished_at"] = time.time()
                 self._save_history_locked()
                 snapshot = dict(job)
                 snapshot.pop("upload_path", None)
-            else:
-                snapshot = None
-        if snapshot is not None:
-            self._broadcast(job_id, "cancelled", snapshot)
-        return True
+                broadcast_event = "cancelled"
+                broadcast_payload = snapshot
+            elif cur_status in ("inspecting", "loading_model", "transcribing", "cancelling"):
+                job["status"] = "cancelling"
+                job["message"] = "Остановка распознавания..."
+                job["eta_seconds"] = None
+                broadcast_event = "status"
+                broadcast_payload = {
+                    "status": "cancelling",
+                    "message": job["message"],
+                    "duration": job.get("duration", 0.0),
+                    "detected_language": job.get("detected_language", ""),
+                    "progress": job.get("progress", 0.0),
+                    "processed_seconds": job.get("processed_seconds", 0.0),
+                    "elapsed_seconds": job.get("elapsed_seconds", 0.0),
+                    "eta_seconds": None,
+                    "speed_x": job.get("speed_x"),
+                    "started_at": job.get("started_at", 0.0),
+                    "transcribe_started_at": job.get("transcribe_started_at", 0.0),
+                }
+
+        if broadcast_event and broadcast_payload is not None:
+            self._broadcast(job_id, broadcast_event, broadcast_payload)
+        return self.get_job(job_id)
 
     def delete_job(self, job_id: str) -> bool:
         with self._lock:
@@ -471,38 +544,82 @@ class JobManager:
                 cancel_ev = self._cancel_events.get(job_id)
                 if not job or job.get("status") == "cancelled" or (cancel_ev and cancel_ev.is_set()):
                     continue
+                job["started_at"] = time.time()
+                job["transcribe_started_at"] = 0.0
+                job["finished_at"] = 0.0
+                job["eta_seconds"] = None
+                job["speed_x"] = None
+                job["processed_seconds"] = 0.0
                 upload_path = Path(job["upload_path"])
                 model_id = job["model"]
+                device_id = job.get("device", "cpu")
                 language = job["language"]
                 auto_save = job.get("auto_save", True)
                 job_output_dir = job.get("output_dir") or ""
                 filename = job["filename"]
 
+            def _update_eta_locked(cur: dict[str, Any], audio_done: float, total_dur: float) -> None:
+                now = time.time()
+                t_start = cur.get("transcribe_started_at") or cur.get("started_at") or now
+                elapsed = max(0.0, now - t_start)
+                cur["elapsed_seconds"] = round(elapsed, 1)
+                if audio_done > cur.get("processed_seconds", 0.0):
+                    cur["processed_seconds"] = round(audio_done, 2)
+                done = cur.get("processed_seconds", 0.0)
+                dur = total_dur or cur.get("duration") or 0.0
+                if dur > 0 and elapsed >= 1.5 and done >= 2.0:
+                    speed = done / elapsed
+                    if speed > 0.05:
+                        rem = max(0.0, dur - done)
+                        cur["eta_seconds"] = round(rem / speed, 1)
+                        cur["speed_x"] = round(speed, 1)
+
             def on_status(stage: str, payload: dict[str, Any]) -> None:
+                if cancel_ev and cancel_ev.is_set():
+                    return
                 with self._lock:
                     cur = self._jobs.get(job_id)
-                    if not cur:
+                    if not cur or cur.get("status") in ("cancelling", "cancelled"):
                         return
                     cur["status"] = stage
                     cur["message"] = payload.get("message", cur["message"])
+                    if stage == "transcribing" and not cur.get("transcribe_started_at"):
+                        cur["transcribe_started_at"] = time.time()
                     if payload.get("duration"):
                         cur["duration"] = round(float(payload["duration"]), 2)
                     if payload.get("detected_language"):
                         cur["detected_language"] = payload["detected_language"]
                     if payload.get("media_type"):
                         cur["media_type"] = payload["media_type"]
-                self._broadcast(
-                    job_id,
-                    "status",
-                    {
+                    if payload.get("progress") is not None:
+                        cur["progress"] = max(cur.get("progress", 0.0), float(payload["progress"]))
+                    if payload.get("processed_seconds") is not None:
+                        _update_eta_locked(
+                            cur,
+                            float(payload["processed_seconds"]),
+                            float(payload.get("duration") or cur.get("duration") or 0.0),
+                        )
+                    else:
+                        t_base = cur.get("started_at") or time.time()
+                        cur["elapsed_seconds"] = round(max(0.0, time.time() - t_base), 1)
+                    status_payload = {
                         "status": stage,
-                        "message": payload.get("message", ""),
-                        "duration": payload.get("duration", 0.0),
-                        "detected_language": payload.get("detected_language", ""),
-                    },
-                )
+                        "message": cur["message"],
+                        "duration": cur["duration"],
+                        "detected_language": cur.get("detected_language", ""),
+                        "progress": cur.get("progress", 0.0),
+                        "processed_seconds": cur.get("processed_seconds", 0.0),
+                        "elapsed_seconds": cur.get("elapsed_seconds", 0.0),
+                        "eta_seconds": cur.get("eta_seconds"),
+                        "speed_x": cur.get("speed_x"),
+                        "started_at": cur.get("started_at", 0.0),
+                        "transcribe_started_at": cur.get("transcribe_started_at", 0.0),
+                    }
+                self._broadcast(job_id, "status", status_payload)
 
             def on_segment(seg: Any, progress: float) -> None:
+                if cancel_ev and cancel_ev.is_set():
+                    raise InterruptedError("Остановлено пользователем")
                 seg_dict = {
                     "id": seg.id,
                     "start": seg.start,
@@ -517,14 +634,17 @@ class JobManager:
                     cur["progress"] = progress
                     cur["text"] = format_paragraphs(cur["segments"])
                     cur["timestamped_text"] = format_timestamped_text(cur["segments"])
-                self._broadcast(
-                    job_id,
-                    "segment",
-                    {
+                    _update_eta_locked(cur, float(seg.end), float(cur.get("duration") or 0.0))
+                    seg_payload = {
                         "segment": seg_dict,
                         "progress": progress,
-                    },
-                )
+                        "processed_seconds": cur.get("processed_seconds", 0.0),
+                        "elapsed_seconds": cur.get("elapsed_seconds", 0.0),
+                        "eta_seconds": cur.get("eta_seconds"),
+                        "speed_x": cur.get("speed_x"),
+                        "transcribe_started_at": cur.get("transcribe_started_at", 0.0),
+                    }
+                self._broadcast(job_id, "segment", seg_payload)
 
             try:
                 result = transcribe_file(
@@ -534,7 +654,12 @@ class JobManager:
                     on_status=on_status,
                     on_segment=on_segment,
                     cancel_event=cancel_ev,
+                    device=device_id,
+                    extra_model_dirs=get_model_dirs(),
                 )
+
+                if cancel_ev and cancel_ev.is_set():
+                    raise InterruptedError("Остановлено пользователем")
 
                 saved_files: dict[str, str] = {}
                 saved_dir = ""
@@ -561,6 +686,13 @@ class JobManager:
                     if cur:
                         cur["status"] = "completed"
                         cur["progress"] = 100.0
+                        now_ts = time.time()
+                        cur["finished_at"] = now_ts
+                        cur["eta_seconds"] = 0.0
+                        cur["elapsed_seconds"] = round(
+                            max(0.0, now_ts - (cur.get("started_at") or cur.get("created_at") or now_ts)),
+                            1,
+                        )
                         cur["message"] = (
                             "Готово"
                             if result["segments"]
@@ -587,8 +719,15 @@ class JobManager:
                 with self._lock:
                     cur = self._jobs.get(job_id)
                     if cur:
+                        now_ts = time.time()
                         cur["status"] = "cancelled"
-                        cur["message"] = "Распознавание отменено"
+                        cur["message"] = "Остановлено пользователем"
+                        cur["eta_seconds"] = None
+                        cur["finished_at"] = now_ts
+                        cur["elapsed_seconds"] = round(
+                            max(0.0, now_ts - (cur.get("started_at") or cur.get("created_at") or now_ts)),
+                            1,
+                        )
                         self._save_history_locked()
                         snapshot = dict(cur)
                         snapshot.pop("upload_path", None)
@@ -637,9 +776,17 @@ async def index() -> FileResponse:
 @app.get("/api/config")
 async def get_config() -> JSONResponse:
     extra_dirs = get_model_dirs()
-    disc = await asyncio.to_thread(discover_models, extra_dirs)
+    dev_info = await asyncio.to_thread(detect_compute_devices)
+    active_device = get_preferred_device(dev_info)
+    backend = "vulkan" if active_device.startswith("vulkan") else "cpu"
+    disc = await asyncio.to_thread(discover_models, extra_dirs, backend)
     return JSONResponse(
         {
+            "devices": dev_info["devices"],
+            "recommended_device": dev_info["recommended"],
+            "active_device": active_device,
+            "has_vulkan": dev_info["has_vulkan"],
+            "backend": backend,
             "models": disc["models"],
             "recommended_model": disc["recommended"],
             "installed_models_count": disc["installed_count"],
@@ -655,14 +802,22 @@ async def get_config() -> JSONResponse:
 
 
 @app.get("/api/models")
-async def scan_models() -> JSONResponse:
+async def scan_models(backend: str = Query("auto")) -> JSONResponse:
     extra_dirs = get_model_dirs()
-    disc = await asyncio.to_thread(discover_models, extra_dirs)
+    if backend == "auto":
+        active_device = get_preferred_device()
+        target_backend = "vulkan" if active_device.startswith("vulkan") else "cpu"
+    else:
+        target_backend = "vulkan" if backend.startswith("vulkan") else "cpu"
+    disc = await asyncio.to_thread(discover_models, extra_dirs, target_backend)
     return JSONResponse(
         {
+            "backend": target_backend,
             "models": disc["models"],
             "recommended_model": disc["recommended"],
+            "recommended": disc["recommended"],
             "installed_models_count": disc["installed_count"],
+            "installed_count": disc["installed_count"],
             "model_dirs": extra_dirs,
             "scanned_model_dirs": disc["scanned_dirs"],
         }
@@ -672,44 +827,74 @@ async def scan_models() -> JSONResponse:
 class ModelDirRequest(BaseModel):
     path: str = ""
     browse: bool = False
+    backend: str = "auto"
 
 
 @app.post("/api/model-dirs")
 async def add_custom_model_dir(payload: ModelDirRequest) -> JSONResponse:
+    target_backend = (
+        ("vulkan" if get_preferred_device().startswith("vulkan") else "cpu")
+        if payload.backend == "auto"
+        else ("vulkan" if payload.backend.startswith("vulkan") else "cpu")
+    )
     raw = payload.path
     if payload.browse:
         initial = str(BASE_DIR)
         raw = await asyncio.to_thread(_run_tk_folder_dialog, initial)
         if not raw:
             extra_dirs = get_model_dirs()
-            disc = await asyncio.to_thread(discover_models, extra_dirs)
-            return JSONResponse({"cancelled": True, "model_dirs": extra_dirs, **disc})
+            disc = await asyncio.to_thread(discover_models, extra_dirs, target_backend)
+            return JSONResponse({"cancelled": True, "backend": target_backend, "model_dirs": extra_dirs, **disc})
     try:
         dirs = await asyncio.to_thread(add_model_dir, raw)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    disc = await asyncio.to_thread(discover_models, dirs)
-    return JSONResponse({"cancelled": False, "model_dirs": dirs, **disc})
+    disc = await asyncio.to_thread(discover_models, dirs, target_backend)
+    return JSONResponse({"cancelled": False, "backend": target_backend, "model_dirs": dirs, **disc})
 
 
 @app.delete("/api/model-dirs")
-async def delete_custom_model_dir(path: str = Query(...)) -> JSONResponse:
+async def delete_custom_model_dir(
+    path: str = Query(...),
+    backend: str = Query("auto"),
+) -> JSONResponse:
+    target_backend = (
+        ("vulkan" if get_preferred_device().startswith("vulkan") else "cpu")
+        if backend == "auto"
+        else ("vulkan" if backend.startswith("vulkan") else "cpu")
+    )
     dirs = await asyncio.to_thread(remove_model_dir, path)
-    disc = await asyncio.to_thread(discover_models, dirs)
-    return JSONResponse({"model_dirs": dirs, **disc})
+    disc = await asyncio.to_thread(discover_models, dirs, target_backend)
+    return JSONResponse({"backend": target_backend, "model_dirs": dirs, **disc})
 
 
 class SettingsUpdateRequest(BaseModel):
-    output_dir: str = ""
+    output_dir: Optional[str] = None
+    device: Optional[str] = None
 
 
 @app.post("/api/settings")
 async def update_settings(payload: SettingsUpdateRequest) -> JSONResponse:
     try:
-        target = await asyncio.to_thread(set_output_dir, payload.output_dir)
+        out_dir = (
+            await asyncio.to_thread(set_output_dir, payload.output_dir)
+            if payload.output_dir is not None
+            else get_output_dir()
+        )
+        active_dev = (
+            await asyncio.to_thread(set_preferred_device, payload.device)
+            if payload.device is not None
+            else get_preferred_device()
+        )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Некорректная папка: {exc}") from exc
-    return JSONResponse({"output_dir": str(target), "default_output_dir": str(TRANSCRIPTS_DIR)})
+        raise HTTPException(status_code=400, detail=f"Некорректная настройка: {exc}") from exc
+    return JSONResponse(
+        {
+            "output_dir": str(out_dir),
+            "default_output_dir": str(TRANSCRIPTS_DIR),
+            "device": active_dev,
+        }
+    )
 
 
 class BrowseFolderRequest(BaseModel):
@@ -745,6 +930,7 @@ async def upload_and_transcribe(
     language: str = Form("auto"),
     auto_save: bool = Form(True),
     output_dir: str = Form(""),
+    device: str = Form(""),
 ) -> JSONResponse:
     orig_name = Path(file.filename or "audio.wav").name
     ext = Path(orig_name).suffix.lower()
@@ -784,6 +970,7 @@ async def upload_and_transcribe(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Некорректная папка сохранения: {exc}") from exc
 
+    chosen_device = device.strip() or get_preferred_device()
     job = job_manager.create_job(
         filename=orig_name,
         upload_path=dest_path,
@@ -793,6 +980,7 @@ async def upload_and_transcribe(
         media_type=media_info.media_type,
         duration=media_info.duration,
         output_dir=validated_out_dir,
+        device=chosen_device,
     )
     return JSONResponse({"job": job})
 
@@ -805,6 +993,7 @@ async def upload_raw_and_transcribe(
     language: str = Query("auto"),
     auto_save: bool = Query(True),
     output_dir: str = Query(""),
+    device: str = Query(""),
 ) -> JSONResponse:
     """Single-pass streaming upload without %TEMP% spooling or size limits (ideal for 2+ hour files)."""
     orig_name = Path(filename).name
@@ -848,6 +1037,7 @@ async def upload_raw_and_transcribe(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Некорректная папка сохранения: {exc}") from exc
 
+    chosen_device = device.strip() or get_preferred_device()
     job = job_manager.create_job(
         filename=orig_name,
         upload_path=dest_path,
@@ -857,6 +1047,7 @@ async def upload_raw_and_transcribe(
         media_type=media_info.media_type,
         duration=media_info.duration,
         output_dir=validated_out_dir,
+        device=chosen_device,
     )
     return JSONResponse({"job": job})
 
@@ -867,6 +1058,7 @@ class LocalPathRequest(BaseModel):
     language: str = "auto"
     auto_save: bool = True
     output_dir: str = ""
+    device: str = ""
 
 
 @app.post("/api/transcribe-path")
@@ -896,6 +1088,7 @@ async def transcribe_local_path(payload: LocalPathRequest) -> JSONResponse:
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    chosen_device = payload.device.strip() or get_preferred_device()
     job = job_manager.create_job(
         filename=src.name,
         upload_path=src,
@@ -906,6 +1099,7 @@ async def transcribe_local_path(payload: LocalPathRequest) -> JSONResponse:
         duration=media_info.duration,
         is_external=True,
         output_dir=validated_out_dir,
+        device=chosen_device,
     )
     return JSONResponse({"job": job})
 
@@ -958,9 +1152,10 @@ async def stream_job_events(job_id: str) -> StreamingResponse:
 
 @app.post("/api/jobs/{job_id}/cancel")
 async def cancel_job(job_id: str) -> JSONResponse:
-    if not job_manager.cancel_job(job_id):
+    job = job_manager.cancel_job(job_id)
+    if not job:
         raise HTTPException(status_code=404, detail="Задача не найдена")
-    return JSONResponse({"ok": True})
+    return JSONResponse({"ok": True, "job": job})
 
 
 @app.delete("/api/jobs/{job_id}")

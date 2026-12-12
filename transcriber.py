@@ -17,7 +17,19 @@ from docx import Document
 from docx.shared import Pt, RGBColor
 from faster_whisper import WhisperModel
 from faster_whisper.utils import _MODELS
+from faster_whisper.vad import VadOptions, get_speech_timestamps
 from huggingface_hub import scan_cache_dir, try_to_load_from_cache
+
+from vulkan_backend import (
+    detect_vulkan_devices,
+    discover_vulkan_models,
+    ensure_vulkan_runtime,
+    get_vulkan_model_display_name,
+    is_vulkan_model_cached,
+    is_vulkan_runtime_ready,
+    resolve_vulkan_model_path,
+    run_vulkan_chunk,
+)
 
 SUPPORTED_AUDIO_EXTENSIONS = {
     ".mp3", ".wav", ".wave", ".ogg", ".oga", ".opus", ".m4a", ".m4b", ".m4p",
@@ -308,11 +320,52 @@ def is_model_cached(model_id: str) -> bool:
         return False
 
 
-def discover_models(extra_dirs: Optional[Iterable[str | Path]] = None) -> dict:
+def detect_compute_devices(force_refresh: bool = False) -> dict:
+    """Return available compute devices (Vulkan GPUs + CPU) and recommended default."""
+    vulkan_devs = detect_vulkan_devices(force_refresh=force_refresh)
+    cpu_dev = {
+        "id": "cpu",
+        "backend": "cpu",
+        "device_index": 0,
+        "name": "CPU",
+        "discrete": False,
+        "label": "CPU (процессор, faster-whisper)",
+        "runtime_ready": True,
+    }
+    devices = list(vulkan_devs) + [cpu_dev]
+    discrete_vk = [d for d in vulkan_devs if d.get("discrete")]
+    if discrete_vk:
+        recommended = discrete_vk[0]["id"]
+    elif vulkan_devs:
+        recommended = vulkan_devs[0]["id"]
+    else:
+        recommended = "cpu"
+    return {
+        "devices": devices,
+        "recommended": recommended,
+        "has_vulkan": len(vulkan_devs) > 0,
+    }
+
+
+def get_device_display_name(device_id: str) -> str:
+    if not device_id or device_id == "cpu":
+        return "CPU"
+    for d in detect_compute_devices()["devices"]:
+        if d["id"] == device_id:
+            return d["label"]
+    return device_id
+
+
+def discover_models(
+    extra_dirs: Optional[Iterable[str | Path]] = None,
+    backend: str = "cpu",
+) -> dict:
     """
-    Auto-detect pre-installed CTranslate2 Whisper models across HuggingFace cache,
-    the local models/ directory, common caches, and user-configured folders.
+    Auto-detect pre-installed Whisper models for the chosen backend ('cpu' or 'vulkan').
     """
+    if backend and backend.startswith("vulkan"):
+        return discover_vulkan_models(extra_dirs=extra_dirs)
+
     repo_to_catalog: dict[str, str] = {}
     catalog_by_id: dict[str, dict] = {}
     for item in MODEL_CATALOG:
@@ -428,13 +481,18 @@ def discover_models(extra_dirs: Optional[Iterable[str | Path]] = None) -> dict:
     }
 
 
-def get_models_status(extra_dirs: Optional[Iterable[str | Path]] = None) -> list[dict]:
-    """Return all catalog and discovered pre-installed models."""
-    return discover_models(extra_dirs=extra_dirs)["models"]
+def get_models_status(
+    extra_dirs: Optional[Iterable[str | Path]] = None,
+    backend: str = "cpu",
+) -> list[dict]:
+    """Return all catalog and discovered pre-installed models for backend."""
+    return discover_models(extra_dirs=extra_dirs, backend=backend)["models"]
 
 
-def get_model_display_name(model_id: str) -> str:
+def get_model_display_name(model_id: str, backend: str = "cpu") -> str:
     """Return a clean human-readable model label for UI and logs."""
+    if backend and backend.startswith("vulkan"):
+        return get_vulkan_model_display_name(model_id)
     for item in MODEL_CATALOG:
         if item["id"] == model_id:
             return item["id"]
@@ -826,6 +884,161 @@ def save_docx_document(
     return path
 
 
+def _transcribe_vulkan(
+    file_path: str | Path,
+    media_info: MediaInfo,
+    model_id: str,
+    device_index: int,
+    language: str,
+    on_status: Optional[Callable[[str, dict], None]],
+    on_segment: Optional[Callable[[TranscriptSegment, float], None]],
+    cancel_event: Optional[threading.Event],
+    chunk_seconds: int,
+    extra_model_dirs: Optional[Iterable[str | Path]],
+) -> dict:
+    if not is_vulkan_runtime_ready():
+        if on_status:
+            on_status(
+                "loading_model",
+                {
+                    "message": "Скачивание Vulkan-движка whisper.cpp (~18 МБ, только один раз)...",
+                    "duration": media_info.duration,
+                    "media_type": media_info.media_type,
+                },
+            )
+        ensure_vulkan_runtime()
+
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("Отменено пользователем")
+
+    cached = is_vulkan_model_cached(model_id, extra_dirs=extra_model_dirs)
+    display_model = get_model_display_name(model_id, backend="vulkan")
+    if on_status:
+        msg = (
+            f"Подготовка Vulkan-модели «{display_model}»..."
+            if cached
+            else f"Скачивание Vulkan-модели «{display_model}» (только при первом запуске)..."
+        )
+        on_status(
+            "loading_model",
+            {
+                "message": msg,
+                "model": display_model,
+                "cached": cached,
+                "duration": media_info.duration,
+                "media_type": media_info.media_type,
+            },
+        )
+
+    lang_arg = "auto" if not language or language == "auto" else language
+    detected_language = "" if lang_arg == "auto" else lang_arg
+    total_duration = media_info.duration
+    segments: list[TranscriptSegment] = []
+    seg_counter = 0
+    max_end_seen = 0.0
+    vk_chunk_seconds = min(chunk_seconds, 180)
+
+    with _INFERENCE_LOCK:
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Отменено пользователем")
+
+        model_path = resolve_vulkan_model_path(model_id, extra_dirs=extra_model_dirs)
+
+        if on_status:
+            on_status(
+                "transcribing",
+                {
+                    "message": "Распознавание на видеокарте (Vulkan)...",
+                    "duration": total_duration,
+                    "media_type": media_info.media_type,
+                },
+            )
+
+        chunk_lang = lang_arg
+        vad_opts = VadOptions(min_silence_duration_ms=500)
+
+        for offset_sec, audio_chunk in iter_audio_chunks(
+            file_path,
+            sampling_rate=16000,
+            chunk_seconds=vk_chunk_seconds,
+        ):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Отменено пользователем")
+
+            chunk_dur = len(audio_chunk) / 16000.0
+            max_end_seen = max(max_end_seen, offset_sec + chunk_dur)
+            effective_total = max(total_duration, max_end_seen)
+            if total_duration <= 0:
+                total_duration = max_end_seen
+
+            if len(audio_chunk) > 0:
+                # Skip pure silence chunks via Silero VAD so GPU won't hallucinate on dead air
+                has_speech = bool(get_speech_timestamps(audio_chunk, vad_opts))
+                if has_speech:
+                    raw_segs, chunk_detected = run_vulkan_chunk(
+                        audio_chunk,
+                        model_path=model_path,
+                        device_index=device_index,
+                        language=chunk_lang,
+                        cancel_event=cancel_event,
+                    )
+                    if chunk_detected and not detected_language:
+                        detected_language = chunk_detected
+                        if chunk_lang == "auto":
+                            chunk_lang = chunk_detected
+                        if on_status:
+                            on_status(
+                                "transcribing",
+                                {
+                                    "message": "Распознавание на видеокарте (Vulkan)...",
+                                    "duration": effective_total,
+                                    "detected_language": detected_language,
+                                },
+                            )
+
+                    for st, en, text in raw_segs:
+                        seg_counter += 1
+                        seg = TranscriptSegment(
+                            id=seg_counter,
+                            start=round(offset_sec + st, 2),
+                            end=round(offset_sec + en, 2),
+                            text=text,
+                        )
+                        segments.append(seg)
+                        progress = (
+                            min(99.0, round((seg.end / effective_total) * 100.0, 1))
+                            if effective_total > 0
+                            else 0.0
+                        )
+                        if on_segment:
+                            on_segment(seg, progress)
+
+            if on_status and effective_total > 0:
+                chunk_progress = min(99.0, round((max_end_seen / effective_total) * 100.0, 1))
+                on_status(
+                    "transcribing",
+                    {
+                        "message": "Распознавание на видеокарте (Vulkan)...",
+                        "duration": effective_total,
+                        "processed_seconds": round(max_end_seen, 2),
+                        "progress": chunk_progress,
+                    },
+                )
+
+            del audio_chunk
+
+    final_duration = round(max(total_duration, max_end_seen), 2)
+    return {
+        "segments": [asdict(s) for s in segments],
+        "text": format_paragraphs(segments),
+        "timestamped_text": format_timestamped_text(segments),
+        "duration": final_duration,
+        "media_type": media_info.media_type,
+        "language": detected_language,
+        "language_probability": 1.0 if detected_language else 0.0,
+    }
+
+
 def transcribe_file(
     file_path: str | Path,
     model_id: str = "small",
@@ -834,16 +1047,15 @@ def transcribe_file(
     on_segment: Optional[Callable[[TranscriptSegment, float], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     chunk_seconds: int = 600,
+    device: str = "cpu",
+    extra_model_dirs: Optional[Iterable[str | Path]] = None,
 ) -> dict:
     """
-    Transcribe an audio or video file locally using faster-whisper.
+    Transcribe an audio or video file locally using either CPU (faster-whisper)
+    or Vulkan GPU (whisper.cpp).
 
-    Processes media in bounded streaming chunks (~10 min each) so 2+ hour audio/video
-    files run reliably with low memory footprint and no duration limit.
-
-    Callbacks:
-    - on_status(stage, payload): stage in {'inspecting', 'loading_model', 'transcribing'}
-    - on_segment(segment, progress_pct): called for each decoded segment
+    Processes media in bounded streaming chunks so 2+ hour audio/video files
+    run reliably with low memory footprint and no duration limit.
     """
     if on_status:
         on_status("inspecting", {"message": "Проверка аудиодорожки..."})
@@ -852,6 +1064,24 @@ def transcribe_file(
 
     if cancel_event and cancel_event.is_set():
         raise InterruptedError("Отменено пользователем")
+
+    if device and device.startswith("vulkan"):
+        try:
+            dev_idx = int(device.split(":", 1)[1]) if ":" in device else 0
+        except ValueError:
+            dev_idx = 0
+        return _transcribe_vulkan(
+            file_path=file_path,
+            media_info=media_info,
+            model_id=model_id,
+            device_index=dev_idx,
+            language=language,
+            on_status=on_status,
+            on_segment=on_segment,
+            cancel_event=cancel_event,
+            chunk_seconds=chunk_seconds,
+            extra_model_dirs=extra_model_dirs,
+        )
 
     cached = is_model_cached(model_id)
     display_model = get_model_display_name(model_id)
@@ -972,6 +1202,19 @@ def transcribe_file(
 
                 if on_segment:
                     on_segment(seg, progress)
+
+            effective_total = max(total_duration, max_end_seen)
+            if on_status and effective_total > 0:
+                chunk_progress = min(99.0, round((max_end_seen / effective_total) * 100.0, 1))
+                on_status(
+                    "transcribing",
+                    {
+                        "message": "Распознавание речи...",
+                        "duration": effective_total,
+                        "processed_seconds": round(max_end_seen, 2),
+                        "progress": chunk_progress,
+                    },
+                )
 
             del audio_chunk
 

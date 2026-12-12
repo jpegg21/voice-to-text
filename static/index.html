@@ -45,6 +45,12 @@
 
       <section class="panel settings-panel">
         <div class="field">
+          <label for="device-select">Устройство (видеокарта / CPU)</label>
+          <select id="device-select"></select>
+          <div id="device-hint" class="field-hint"></div>
+        </div>
+
+        <div class="field">
           <div class="field-header">
             <label for="model-select">Модель распознавания</label>
             <div class="field-actions">
@@ -136,9 +142,14 @@
           <div class="progress-track">
             <div id="progress-bar" class="progress-bar" style="width: 0%"></div>
           </div>
+          <div class="progress-timing">
+            <span id="progress-elapsed-eta">Прошло: 00:00</span>
+            <span id="progress-finish-time" class="finish-badge">Оценка времени...</span>
+          </div>
         </div>
 
         <div id="error-banner" class="error-banner hidden"></div>
+        <div id="cancelled-banner" class="cancelled-banner hidden"></div>
 
         <div id="saved-banner" class="saved-banner hidden">
           <span id="saved-banner-text"></span>

@@ -20,6 +20,8 @@ const els = {
   uploadProgressBar: document.getElementById("upload-progress-bar"),
   localPathInput: document.getElementById("local-path-input"),
   localPathBtn: document.getElementById("local-path-btn"),
+  deviceSelect: document.getElementById("device-select"),
+  deviceHint: document.getElementById("device-hint"),
   modelSelect: document.getElementById("model-select"),
   modelHint: document.getElementById("model-hint"),
   modelDirsList: document.getElementById("model-dirs-list"),
@@ -44,7 +46,10 @@ const els = {
   progressMessage: document.getElementById("progress-message"),
   progressPercent: document.getElementById("progress-percent"),
   progressBar: document.getElementById("progress-bar"),
+  progressElapsedEta: document.getElementById("progress-elapsed-eta"),
+  progressFinishTime: document.getElementById("progress-finish-time"),
   errorBanner: document.getElementById("error-banner"),
+  cancelledBanner: document.getElementById("cancelled-banner"),
   savedBanner: document.getElementById("saved-banner"),
   savedBannerText: document.getElementById("saved-banner-text"),
   playerWrapper: document.getElementById("player-wrapper"),
@@ -102,7 +107,7 @@ function highlightMatch(text, query) {
   return escapeHtml(text).replace(re, "<mark>$1</mark>");
 }
 
-function statusLabel(status, progress) {
+function statusLabel(status, progress, etaSeconds) {
   switch (status) {
     case "queued":
       return "В очереди";
@@ -110,12 +115,19 @@ function statusLabel(status, progress) {
       return "Проверка файла...";
     case "loading_model":
       return "Загрузка модели...";
-    case "transcribing":
-      return `Распознавание ${Math.round(progress || 0)}%`;
+    case "cancelling":
+      return "Остановка...";
+    case "transcribing": {
+      const pct = `${Math.round(progress || 0)}%`;
+      if (etaSeconds !== null && etaSeconds !== undefined && etaSeconds > 0) {
+        return `${pct} • ~${formatDuration(etaSeconds)}`;
+      }
+      return `Распознавание ${pct}`;
+    }
     case "completed":
       return "Готово";
     case "cancelled":
-      return "Отменено";
+      return "Остановлено";
     case "error":
       return "Ошибка";
     default:
@@ -124,7 +136,7 @@ function statusLabel(status, progress) {
 }
 
 function isJobActive(status) {
-  return ["queued", "inspecting", "loading_model", "transcribing"].includes(status);
+  return ["queued", "inspecting", "loading_model", "transcribing", "cancelling"].includes(status);
 }
 
 function formatParagraphsClient(segments) {
@@ -157,8 +169,32 @@ function formatTimestampedClient(segments) {
     .join("\n");
 }
 
+function currentBackend() {
+  const devId = els.deviceSelect.value || state.config?.active_device || "cpu";
+  return devId.startsWith("vulkan") ? "vulkan" : "cpu";
+}
+
+function updateDeviceHint() {
+  if (!state.config?.devices) return;
+  const dev = state.config.devices.find((d) => d.id === els.deviceSelect.value);
+  if (!dev) return;
+  if (dev.backend === "vulkan") {
+    els.deviceHint.textContent = dev.runtime_ready
+      ? "Ускорение на видеокарте через Vulkan (whisper.cpp)."
+      : "При первом запуске скачается Vulkan-движок (~18 МБ).";
+  } else {
+    els.deviceHint.textContent = "Обработка на процессоре (faster-whisper).";
+  }
+}
+
 function renderModelsDropdown(data, preferredModel = "") {
-  const prevModel = preferredModel || els.modelSelect.value || localStorage.getItem("selectedModel") || data.recommended_model || "small";
+  const backend = data.backend || currentBackend();
+  const prevModel =
+    preferredModel ||
+    localStorage.getItem(`selectedModel_${backend}`) ||
+    data.recommended_model ||
+    data.recommended ||
+    "small";
   els.modelSelect.innerHTML = "";
 
   const installed = (data.models || []).filter((m) => m.cached);
@@ -230,7 +266,21 @@ async function fetchConfig() {
   const data = await res.json();
   state.config = data;
 
-  const userSavedModel = localStorage.getItem("selectedModel");
+  els.deviceSelect.innerHTML = "";
+  for (const d of data.devices || []) {
+    const opt = document.createElement("option");
+    opt.value = d.id;
+    opt.textContent = d.label;
+    els.deviceSelect.appendChild(opt);
+  }
+  const activeDev = data.active_device || data.recommended_device || "cpu";
+  if ([...els.deviceSelect.options].some((o) => o.value === activeDev)) {
+    els.deviceSelect.value = activeDev;
+  }
+  updateDeviceHint();
+
+  const backend = data.backend || currentBackend();
+  const userSavedModel = localStorage.getItem(`selectedModel_${backend}`);
   renderModelsDropdown(data, userSavedModel || data.recommended_model || "small");
 
   const prevLang = els.languageSelect.value || localStorage.getItem("selectedLang") || "auto";
@@ -264,7 +314,8 @@ function updateModelHint() {
 }
 
 async function refreshModels(showNotification = true) {
-  const res = await fetch("/api/models");
+  const backend = currentBackend();
+  const res = await fetch(`/api/models?backend=${encodeURIComponent(backend)}`);
   if (!res.ok) return;
   const data = await res.json();
   state.config = { ...(state.config || {}), ...data };
@@ -280,7 +331,7 @@ async function addModelDirDialog() {
     const res = await fetch("/api/model-dirs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ browse: true }),
+      body: JSON.stringify({ browse: true, backend: currentBackend() }),
     });
     const data = await res.json();
     if (!res.ok) {
@@ -298,13 +349,33 @@ async function addModelDirDialog() {
 }
 
 async function removeModelDir(dirPath) {
-  const res = await fetch(`/api/model-dirs?path=${encodeURIComponent(dirPath)}`, {
-    method: "DELETE",
-  });
+  const res = await fetch(
+    `/api/model-dirs?path=${encodeURIComponent(dirPath)}&backend=${encodeURIComponent(currentBackend())}`,
+    { method: "DELETE" }
+  );
   if (!res.ok) return;
   const data = await res.json();
   state.config = { ...(state.config || {}), ...data };
   renderModelsDropdown(state.config);
+}
+
+async function onDeviceChange() {
+  const devId = els.deviceSelect.value;
+  updateDeviceHint();
+  await fetch("/api/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ device: devId }),
+  }).catch(() => {});
+
+  const backend = currentBackend();
+  const res = await fetch(`/api/models?backend=${encodeURIComponent(backend)}`);
+  if (res.ok) {
+    const data = await res.json();
+    state.config = { ...(state.config || {}), ...data, active_device: devId };
+    const saved = localStorage.getItem(`selectedModel_${backend}`);
+    renderModelsDropdown(state.config, saved || data.recommended_model || "small");
+  }
 }
 
 async function fetchJobs() {
@@ -366,7 +437,7 @@ function renderJobsList() {
 
     const st = document.createElement("span");
     st.className = `status-dot ${statusClass}`;
-    st.textContent = `● ${statusLabel(job.status, job.progress)}`;
+    st.textContent = `● ${statusLabel(job.status, job.progress, job.eta_seconds)}`;
 
     const dur = document.createElement("span");
     dur.textContent = job.duration > 0 ? formatDuration(job.duration) : "";
@@ -393,6 +464,9 @@ function updateJobSummaryInList(job) {
     message: job.message || "",
     progress: job.progress || 0,
     duration: job.duration || 0,
+    eta_seconds: job.eta_seconds ?? null,
+    elapsed_seconds: job.elapsed_seconds || 0,
+    speed_x: job.speed_x ?? null,
     media_type: job.media_type || "audio",
     has_media: Boolean(job.has_media),
     saved_dir: job.saved_dir || "",
@@ -416,6 +490,56 @@ function closeEventSource() {
   }
 }
 
+function syncTimingAnchor(job, payload = null) {
+  const src = payload || job;
+  job._syncAtMs = Date.now();
+  job._baseElapsed = Number(src.elapsed_seconds || 0);
+  job._baseEta = src.eta_seconds !== undefined ? src.eta_seconds : null;
+  if (src.speed_x !== undefined) job.speed_x = src.speed_x;
+  if (src.eta_seconds !== undefined) job.eta_seconds = src.eta_seconds;
+  if (src.elapsed_seconds !== undefined) job.elapsed_seconds = src.elapsed_seconds;
+}
+
+function updateProgressTimingUI() {
+  const job = state.activeJob;
+  if (!job || !isJobActive(job.status)) return;
+
+  const sinceSync = job._syncAtMs ? Math.max(0, (Date.now() - job._syncAtMs) / 1000) : 0;
+  const liveElapsed = (job._baseElapsed ?? job.elapsed_seconds ?? 0) + (job.status === "queued" ? 0 : sinceSync);
+  const leftParts = [`Прошло: ${formatDuration(liveElapsed)}`];
+
+  const baseEta = job._baseEta !== undefined ? job._baseEta : job.eta_seconds;
+  if (job.status === "transcribing" && baseEta !== null && baseEta !== undefined) {
+    const liveEta = Math.max(1, baseEta - sinceSync);
+    leftParts.push(`Осталось: ~${formatDuration(liveEta)}`);
+    if (job.speed_x) {
+      leftParts.push(`Скорость: ${job.speed_x}×`);
+    }
+    const finishDate = new Date(Date.now() + liveEta * 1000);
+    const finishOpts = liveEta < 90
+      ? { hour: "2-digit", minute: "2-digit", second: "2-digit" }
+      : { hour: "2-digit", minute: "2-digit" };
+    const finishStr = finishDate.toLocaleTimeString("ru-RU", finishOpts);
+    els.progressFinishTime.textContent = `Закончит примерно в ${finishStr}`;
+  } else if (job.status === "cancelling") {
+    els.progressFinishTime.textContent = "Остановка распознавания...";
+  } else if (job.status === "queued") {
+    els.progressFinishTime.textContent = "Ожидает очереди...";
+  } else if (job.status === "loading_model") {
+    els.progressFinishTime.textContent = "Загрузка модели...";
+  } else {
+    els.progressFinishTime.textContent = "Подсчёт времени завершения...";
+  }
+
+  els.progressElapsedEta.textContent = leftParts.join(" • ");
+}
+
+setInterval(() => {
+  if (state.activeJob && isJobActive(state.activeJob.status)) {
+    updateProgressTimingUI();
+  }
+}, 1000);
+
 async function selectJob(jobId) {
   state.activeJobId = jobId;
   renderJobsList();
@@ -425,6 +549,7 @@ async function selectJob(jobId) {
   if (!res.ok) return;
   const data = await res.json();
   state.activeJob = data.job;
+  syncTimingAnchor(state.activeJob);
   renderWorkspace(true);
 
   if (isJobActive(state.activeJob.status)) {
@@ -441,6 +566,7 @@ function subscribeToJob(jobId) {
     const job = JSON.parse(ev.data);
     if (state.activeJobId !== jobId) return;
     state.activeJob = job;
+    syncTimingAnchor(state.activeJob);
     updateJobSummaryInList(job);
     renderWorkspace(false);
   });
@@ -452,6 +578,8 @@ function subscribeToJob(jobId) {
     state.activeJob.message = payload.message || "";
     if (payload.duration) state.activeJob.duration = payload.duration;
     if (payload.detected_language) state.activeJob.detected_language = payload.detected_language;
+    if (payload.progress !== undefined) state.activeJob.progress = payload.progress;
+    syncTimingAnchor(state.activeJob, payload);
     updateJobSummaryInList(state.activeJob);
     renderWorkspace(false);
   });
@@ -468,6 +596,7 @@ function subscribeToJob(jobId) {
     state.activeJob.progress = payload.progress;
     state.activeJob.text = formatParagraphsClient(existing);
     state.activeJob.timestamped_text = formatTimestampedClient(existing);
+    syncTimingAnchor(state.activeJob, payload);
     updateJobSummaryInList(state.activeJob);
     renderWorkspace(false);
   });
@@ -492,6 +621,7 @@ function subscribeToJob(jobId) {
     }
     updateJobSummaryInList(job);
     closeEventSource();
+    showToast("Распознавание остановлено");
   });
 
   es.addEventListener("error", (ev) => {
@@ -562,20 +692,34 @@ function renderWorkspace(reloadPlayer) {
   els.jobMediaBadge.textContent = job.media_type === "video" ? "ВИДЕО" : "АУДИО";
   els.jobFilename.textContent = job.filename;
 
-  const metaParts = [`Модель: ${job.model_label || job.model}`];
+  const metaParts = [
+    `${job.device_label || (job.device?.startsWith("vulkan") ? "GPU Vulkan" : "CPU")}`,
+    `Модель: ${job.model_label || job.model}`,
+  ];
   if (job.duration > 0) metaParts.push(`Длительность: ${formatDuration(job.duration)}`);
   if (job.detected_language) metaParts.push(`Язык: ${job.detected_language.toUpperCase()}`);
   if (job.segments && job.segments.length) metaParts.push(`Фраз: ${job.segments.length}`);
+  if (job.status === "completed" && job.elapsed_seconds > 0) {
+    const took = job.elapsed_seconds < 1 ? "меньше 1 сек" : formatDuration(job.elapsed_seconds);
+    metaParts.push(`Обработано за ${took}`);
+  } else if (job.status === "cancelled") {
+    metaParts.push("Остановлено пользователем");
+  }
   els.jobMeta.textContent = metaParts.join(" • ");
 
   const active = isJobActive(job.status);
   els.cancelJobBtn.classList.toggle("hidden", !active);
+  const isCancelling = job.status === "cancelling";
+  els.cancelJobBtn.disabled = isCancelling;
+  els.cancelJobBtn.textContent = isCancelling ? "Остановка..." : "Остановить";
+
   els.progressPanel.classList.toggle("hidden", !active);
   if (active) {
     const pct = Math.round(job.progress || 0);
     els.progressMessage.textContent = job.message || "Обработка...";
     els.progressPercent.textContent = `${pct}%`;
     els.progressBar.style.width = `${pct}%`;
+    updateProgressTimingUI();
   }
 
   if (job.status === "error" && job.error) {
@@ -583,6 +727,16 @@ function renderWorkspace(reloadPlayer) {
     els.errorBanner.classList.remove("hidden");
   } else {
     els.errorBanner.classList.add("hidden");
+  }
+
+  if (job.status === "cancelled") {
+    const partial = (job.segments || []).length > 0;
+    els.cancelledBanner.textContent = partial
+      ? "⏹ Вы остановили распознавание. Успевшие расшифроваться фразы доступны ниже."
+      : "⏹ Вы остановили распознавание.";
+    els.cancelledBanner.classList.remove("hidden");
+  } else {
+    els.cancelledBanner.classList.add("hidden");
   }
 
   const saved = job.saved_files || {};
@@ -718,7 +872,7 @@ function formatBytes(bytes) {
   return `${val.toFixed(idx >= 2 ? 1 : 0)} ${units[idx]}`;
 }
 
-function uploadSingleFileRaw(file, model, language, autoSave, outputDir) {
+function uploadSingleFileRaw(file, model, language, autoSave, outputDir, device) {
   return new Promise((resolve, reject) => {
     const params = new URLSearchParams({
       filename: file.name,
@@ -726,6 +880,7 @@ function uploadSingleFileRaw(file, model, language, autoSave, outputDir) {
       language,
       auto_save: String(autoSave),
       output_dir: outputDir || "",
+      device: device || "cpu",
     });
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `/api/transcribe-raw?${params.toString()}`);
@@ -770,12 +925,13 @@ async function uploadFiles(fileList) {
   const language = els.languageSelect.value || "auto";
   const autoSave = els.autoSaveCheckbox.checked;
   const outputDir = els.outputDirInput.value.trim();
+  const device = els.deviceSelect.value || "cpu";
 
   let firstJobId = null;
   try {
     for (const file of files) {
       try {
-        const payload = await uploadSingleFileRaw(file, model, language, autoSave, outputDir);
+        const payload = await uploadSingleFileRaw(file, model, language, autoSave, outputDir, device);
         updateJobSummaryInList(payload.job);
         if (!firstJobId) firstJobId = payload.job.id;
       } catch (err) {
@@ -801,6 +957,7 @@ async function submitLocalPath() {
   const language = els.languageSelect.value || "auto";
   const autoSave = els.autoSaveCheckbox.checked;
   const outputDir = els.outputDirInput.value.trim();
+  const device = els.deviceSelect.value || "cpu";
 
   els.localPathBtn.disabled = true;
   try {
@@ -813,6 +970,7 @@ async function submitLocalPath() {
         language,
         auto_save: autoSave,
         output_dir: outputDir,
+        device,
       }),
     });
     const payload = await res.json();
@@ -1030,8 +1188,10 @@ window.addEventListener("drop", (e) => {
   }
 });
 
+els.deviceSelect.addEventListener("change", onDeviceChange);
+
 els.modelSelect.addEventListener("change", () => {
-  localStorage.setItem("selectedModel", els.modelSelect.value);
+  localStorage.setItem(`selectedModel_${currentBackend()}`, els.modelSelect.value);
   updateModelHint();
 });
 
@@ -1093,8 +1253,33 @@ els.outputDirInput.addEventListener("change", () => {
 });
 
 els.cancelJobBtn.addEventListener("click", async () => {
-  if (!state.activeJobId) return;
-  await fetch(`/api/jobs/${state.activeJobId}/cancel`, { method: "POST" });
+  if (!state.activeJobId || !state.activeJob) return;
+  const targetId = state.activeJobId;
+  els.cancelJobBtn.disabled = true;
+  els.cancelJobBtn.textContent = "Остановка...";
+  if (isJobActive(state.activeJob.status)) {
+    state.activeJob.status = "cancelling";
+    state.activeJob.message = "Остановка распознавания...";
+    updateJobSummaryInList(state.activeJob);
+    renderWorkspace(false);
+  }
+  try {
+    const res = await fetch(`/api/jobs/${targetId}/cancel`, { method: "POST" });
+    if (res.ok) {
+      const payload = await res.json();
+      if (payload.job && state.activeJobId === targetId) {
+        state.activeJob = payload.job;
+        updateJobSummaryInList(payload.job);
+        renderWorkspace(false);
+        if (payload.job.status === "cancelled") {
+          closeEventSource();
+          showToast("Распознавание остановлено");
+        }
+      }
+    }
+  } catch {
+    showToast("Не удалось отправить сигнал остановки");
+  }
 });
 
 els.localPathBtn.addEventListener("click", submitLocalPath);

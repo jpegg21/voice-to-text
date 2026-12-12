@@ -31,7 +31,12 @@ def main() -> int:
     parser.add_argument(
         "--model",
         default="small",
-        help="Модель Whisper (tiny, base, small, medium, large-v3, large-v3-turbo, repo/id или путь к папке)",
+        help="Модель Whisper (tiny, base, small, medium, large-v3, large-v3-turbo, repo/id или путь)",
+    )
+    parser.add_argument(
+        "--device",
+        default="cpu",
+        help="Устройство: cpu или vulkan:0 / vulkan:1 (видеокарта через Vulkan)",
     )
     parser.add_argument(
         "--language",
@@ -94,6 +99,7 @@ def main() -> int:
                 language=args.language,
                 on_status=on_status,
                 on_segment=on_segment,
+                device=args.device,
             )
         except Exception as exc:
             print(f"[Ошибка] {src.name}: {exc}", file=sys.stderr)
